@@ -39,17 +39,8 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - name: Checkout hiraku_editor
+      - name: Checkout
         uses: actions/checkout@v7
-        with:
-          path: hiraku_editor
-
-      - name: Checkout hiraku engine
-        uses: actions/checkout@v7
-        with:
-          repository: LaoLittle/hiraku
-          path: hiraku
-          token: ${{ secrets.HIRAKU_REPO_TOKEN || github.token }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -59,7 +50,6 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: hiraku_editor
           key: ${{ matrix.name }}-editor-release
           cache-on-failure: true
 
@@ -86,12 +76,10 @@ jobs:
         uses: ilammy/setup-nasm@v1
 
       - name: Test
-        working-directory: hiraku_editor
         shell: bash
         run: cargo test --lib
 
       - name: Build
-        working-directory: hiraku_editor
         shell: bash
         run: |
           cargo build \
@@ -99,7 +87,6 @@ jobs:
             --target ${{ matrix.target }}
 
       - name: Package
-        working-directory: hiraku_editor
         shell: bash
         run: |
           mkdir -p dist
@@ -118,7 +105,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: hiraku-editor-${{ matrix.name }}
-          path: hiraku_editor/dist/*
+          path: dist/*
 
   release:
     name: Create Release

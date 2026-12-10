@@ -16,9 +16,9 @@ bevy = { version = "0.20", features = [
     "bevy_scene",
     "serialize",
 ] }
-hiraku-engine = { path = "../hiraku/hiraku_engine" }
-hiraku-script = { path = "../hiraku/hiraku_script" }
-hiraku-ui = { path = "../hiraku/hiraku_ui" }
+hiraku-engine = { git = "https://github.com/LaoLittle/hiraku.git" }
+hiraku-script = { git = "https://github.com/LaoLittle/hiraku.git" }
+hiraku-ui = { git = "https://github.com/LaoLittle/hiraku.git" }
 lucide-icons = "0.563"
 rfd = "0.15"
 
@@ -30,4 +30,4 @@ panic = "abort"
 codegen-units = 1
 
 [patch.crates-io]
-wgpu-hal = { path = "../hiraku/patches/wgpu-hal" }
+wgpu-hal = { git = "https://github.com/LaoLittle/hiraku.git" }
