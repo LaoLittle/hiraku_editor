@@ -1,0 +1,33 @@
+[package]
+name = "hiraku-editor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Standalone visual novel editor for the Hiraku engine built with Bevy 0.20, bevy_feathers, and bsn!"
+
+[dependencies]
+bevy = { version = "0.20", features = [
+    "3d",
+    "audio",
+    "ui",
+    "vorbis",
+    "jpeg",
+    "bevy_feathers",
+    "bevy_scene",
+    "serialize",
+] }
+hiraku-engine = { path = "../hiraku/hiraku_engine" }
+hiraku-script = { path = "../hiraku/hiraku_script" }
+hiraku-ui = { path = "../hiraku/hiraku_ui" }
+lucide-icons = "0.563"
+rfd = "0.15"
+
+[profile.app-release]
+inherits = "release"
+strip = true
+lto = true
+panic = "abort"
+codegen-units = 1
+
+[patch.crates-io]
+wgpu-hal = { path = "../hiraku/patches/wgpu-hal" }

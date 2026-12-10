@@ -1,0 +1,9 @@
+/target
+/dist
+/saves
+/profile
+/config
+/logs
+/.vscode
+.DS_Store
+Cargo.lock

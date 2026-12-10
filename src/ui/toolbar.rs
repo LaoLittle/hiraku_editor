@@ -1,0 +1,634 @@
+//! Top IDE toolbar built with Bevy 0.20 `bsn!`, official `bevy_feathers` controls,
+//! and Lucide icons.
+//!
+//! Layout mirrors Naninovel Editor:
+//! - Left: Project switcher (`Open...`) + Search filter input
+//! - Center: Transport controls (`Play/Pause`, `Step`, `Run File`, `Restart`)
+//! - Right: `Undo`, `Redo`, `Save`, `Focus`, `Check`, `Layout` preset toggle, and `Log` window toggle
+
+use bevy::{
+    feathers::{
+        constants::{fonts, size},
+        containers::flex_spacer,
+        controls::{
+            ButtonVariant, FeathersTextInput, FeathersTextInputContainer, FeathersToolButton,
+        },
+        display::caption,
+        font_styles::InheritableFont,
+    },
+    input_focus::InputFocus,
+    prelude::*,
+    text::{EditableText, TextEditChange},
+    ui_widgets::Activate,
+    window::PrimaryWindow,
+};
+use hiraku_engine::{
+    input::{HirakuAction, HirakuActionInput},
+    runtime_control::{RestartState, RuntimeControl, RuntimeControlStatus},
+};
+
+use crate::icons::{self, Icon};
+use crate::layout::{EditorLayoutState, Tooltip};
+use crate::model::{EditorProject, LayoutPreset};
+use crate::theme::colors;
+use crate::ui::node_graph::{GraphCanvasView, GraphViewport};
+use crate::ui::viewport::ViewportPlaybackState;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct ProjectTitleLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct SearchInputField;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct PlayPauseIcon;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct SaveDirtyDot;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct LayoutButtonIcon;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct LogStatusDot;
+
+#[derive(Resource, Default)]
+struct RuntimeFeedbackTracker {
+    last_restart: RestartState,
+    last_diag_count: usize,
+}
+
+pub struct ToolbarPlugin;
+
+impl Plugin for ToolbarPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<RuntimeFeedbackTracker>().add_systems(
+            Update,
+            (
+                handle_editor_shortcuts,
+                sync_runtime_feedback,
+                sync_toolbar_labels,
+            ),
+        );
+    }
+}
+
+pub fn toolbar_scene() -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            height: px(40),
+            flex_shrink: 0.0,
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::SpaceBetween,
+            padding: UiRect::horizontal(px(10)),
+            column_gap: px(8),
+            border: UiRect::bottom(px(1)),
+        }
+        BackgroundColor({colors::TOOLBAR_BG})
+        BorderColor::all(colors::PANEL_BORDER)
+        Children [
+            // Left group: Project title / Open + Search
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+            }
+            Children [
+                @FeathersToolButton {
+                    @caption: bsn_list! {
+                        @{icons::button_icon(Icon::FolderOpen, 13.5)}
+                        --
+                        Node { margin: UiRect::left(px(5)) }
+                        @caption("Hiraku Project")
+                        ProjectTitleLabel
+                    },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Open Project Directory")
+                on(on_open_project_clicked)
+                --
+                @FeathersTextInputContainer
+                Node {
+                    width: px(196),
+                    height: px(24),
+                    flex_grow: 0.0,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{icons::icon(Icon::Search, 12.0, colors::TEXT_MUTED)}
+                    --
+                    @FeathersTextInput
+                    SearchInputField
+                    InheritableFont {
+                        font: fonts::REGULAR,
+                        font_size: size::COMPACT_FONT,
+                    }
+                    on(on_search_changed)
+                ]
+            ]
+            --
+            @flex_spacer()
+            --
+            // Center group: Play / Pause / Step / Run File / Restart transport cluster
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(4),
+                padding: UiRect::axes(px(6), px(3)),
+                border_radius: BorderRadius::all(px(6)),
+                border: UiRect::all(px(1)),
+            }
+            BackgroundColor({colors::PANEL_HEADER_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                @FeathersToolButton {
+                    @caption: bsn! {
+                        @{icons::button_icon(Icon::Pause, 14.0)}
+                        PlayPauseIcon
+                    },
+                    @variant: ButtonVariant::Primary,
+                }
+                Tooltip("Play / Pause Preview")
+                on(on_play_pause_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::StepForward, 14.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Step Next Dialogue")
+                on(on_step_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::FilePlay, 14.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Run Active Script")
+                on(on_run_active_script_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 13.5)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Restart Project (F5)")
+                on(on_restart_clicked)
+            ]
+            --
+            @flex_spacer()
+            --
+            // Right group: icon-only actions + Log popup trigger
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(4),
+            }
+            Children [
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Undo2, 14.0)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Undo (Cmd+Z)")
+                on(on_undo_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Redo2, 14.0)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Redo (Cmd+Shift+Z)")
+                on(on_redo_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn_list! {
+                        @{icons::button_icon(Icon::Save, 14.0)}
+                        --
+                        Node {
+                            width: px(5),
+                            height: px(5),
+                            margin: UiRect::left(px(3)),
+                            border_radius: BorderRadius::all(px(3)),
+                        }
+                        SaveDirtyDot
+                        BackgroundColor({Color::NONE})
+                        Pickable::IGNORE
+                    },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Save All Scripts (Cmd+S)")
+                on(on_save_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Crosshair, 14.0)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Focus Playing Line (Cmd+X)")
+                on(on_focus_played_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::CircleCheck, 14.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Check Project Diagnostics")
+                on(on_check_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! {
+                        @{icons::button_icon(Icon::Columns3, 14.0)}
+                        LayoutButtonIcon
+                    },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Cycle Layout Preset")
+                on(on_layout_cycle_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn_list! {
+                        @{icons::button_icon(Icon::ScrollText, 14.0)}
+                        --
+                        Node {
+                            width: px(6),
+                            height: px(6),
+                            margin: UiRect::left(px(4)),
+                            border_radius: BorderRadius::all(px(3)),
+                        }
+                        LogStatusDot
+                        BackgroundColor({Color::NONE})
+                        Pickable::IGNORE
+                    },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Toggle Editor Log")
+                on(on_toggle_log_clicked)
+            ]
+        ]
+    }
+}
+
+fn on_open_project_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut playback: ResMut<ViewportPlaybackState>,
+    mut control: MessageWriter<RuntimeControl>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    if let Some(dir) = rfd::FileDialog::new()
+        .set_title("Open Hiraku Project Directory")
+        .set_directory(&project.root)
+        .pick_folder()
+    {
+        if dir.join("settings.hson").exists() {
+            let next_rev = project.revision.wrapping_add(1);
+            let next_graph_rev = project.graph_revision.wrapping_add(1);
+            *project = EditorProject::load_directory(&dir);
+            project.revision = next_rev;
+            project.graph_revision = next_graph_rev;
+            playback.paused = false;
+            control.write(RuntimeControl::SwitchProject(dir.clone()));
+            if let Ok(mut window) = windows.single_mut() {
+                window.title = format!("Hiraku Editor — {}", project.name);
+            }
+            let name = project.name.clone();
+            project.log_info(format!("Switching runtime to {name}..."));
+            project.bump_graph();
+        } else {
+            project.log_warn("Selected folder has no settings.hson");
+            project.bump();
+        }
+    }
+}
+
+fn on_search_changed(
+    _: On<TextEditChange>,
+    q_search: Single<&EditableText, With<SearchInputField>>,
+    mut project: ResMut<EditorProject>,
+) {
+    let text = q_search.value().to_string();
+    if project.search_query != text {
+        project.search_query = text;
+        project.bump();
+    }
+}
+
+fn on_play_pause_clicked(
+    _: On<Activate>,
+    mut playback: ResMut<ViewportPlaybackState>,
+    mut project: ResMut<EditorProject>,
+) {
+    playback.paused = !playback.paused;
+    if playback.paused {
+        project.log_info("Preview paused");
+    } else {
+        project.log_info("Preview playing");
+    }
+}
+
+fn on_step_clicked(
+    _: On<Activate>,
+    mut playback: ResMut<ViewportPlaybackState>,
+    mut actions: MessageWriter<HirakuActionInput>,
+) {
+    playback.paused = false;
+    actions.write(HirakuActionInput(HirakuAction::NextDialogue));
+}
+
+fn on_run_active_script_clicked(
+    _: On<Activate>,
+    mut playback: ResMut<ViewportPlaybackState>,
+    mut project: ResMut<EditorProject>,
+    mut control: MessageWriter<RuntimeControl>,
+) {
+    let Some(path) = project.active_tab.clone() else {
+        return;
+    };
+    if hiraku_ui::is_ui_source_path(&path)
+        || project
+            .documents
+            .get(&path)
+            .is_some_and(|d| crate::model::graph::is_library_module(&d.source))
+    {
+        project.log_warn("Select a playable story .hks script (not UI or module) to run directly");
+        project.bump();
+        return;
+    }
+    if project.has_dirty_documents() {
+        let _ = project.save_all_dirty();
+    }
+    playback.paused = false;
+    control.write(RuntimeControl::PlayScript { path: path.clone() });
+    project.log_info(format!("Running {path}..."));
+}
+
+fn on_restart_clicked(
+    _: On<Activate>,
+    mut playback: ResMut<ViewportPlaybackState>,
+    mut project: ResMut<EditorProject>,
+    mut control: MessageWriter<RuntimeControl>,
+) {
+    if project.has_dirty_documents() {
+        let _ = project.save_all_dirty();
+    }
+    playback.paused = false;
+    control.write(RuntimeControl::RestartSavedProject);
+    project.log_info("Restarting saved project...");
+}
+
+fn on_undo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.undo_active();
+}
+
+fn on_redo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.redo_active();
+}
+
+fn on_save_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    if let Err(err) = project.save_all_dirty() {
+        project.log_error(err);
+        project.bump();
+    }
+}
+
+fn on_focus_played_clicked(
+    _: On<Activate>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
+    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    mut view: ResMut<GraphCanvasView>,
+    mut project: ResMut<EditorProject>,
+) {
+    let Some(status) = runtime_status else {
+        return;
+    };
+    if let Some(script) = status.current_script.as_deref() {
+        project.graph_folder_scope = None;
+        project.focus_playing(script, status.current_line);
+        if let Some(node_id) = project.graph.node_for_script(script)
+            && let Some(node) = project.graph.node(node_id)
+        {
+            let vp_size = q_vp
+                .single()
+                .map(|c| c.size() * c.inverse_scale_factor())
+                .unwrap_or(Vec2::new(720.0, 340.0));
+            view.target_zoom = 1.0;
+            let center_world = node.position + Vec2::new(118.0, 64.0);
+            view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+        }
+    } else {
+        project.log_warn("No active script running");
+        project.bump();
+    }
+}
+
+fn on_check_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.run_diagnostics();
+}
+
+fn on_layout_cycle_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut layout: ResMut<EditorLayoutState>,
+) {
+    layout.viewport_maximized = false;
+    project.layout_preset = project.layout_preset.next();
+    project.bump();
+}
+
+fn on_toggle_log_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.toggle_log_window();
+}
+
+fn handle_editor_shortcuts(
+    keys: Res<ButtonInput<KeyCode>>,
+    focus: Res<InputFocus>,
+    editable: Query<(), With<EditableText>>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
+    mut project: ResMut<EditorProject>,
+    mut control: MessageWriter<RuntimeControl>,
+) {
+    let cmd = keys.any_pressed([
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+    ]);
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+
+    if cmd && keys.just_pressed(KeyCode::KeyS) {
+        if let Err(err) = project.save_all_dirty() {
+            project.log_error(err);
+            project.bump();
+        }
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::F5) {
+        if project.has_dirty_documents() {
+            let _ = project.save_all_dirty();
+        }
+        control.write(RuntimeControl::RestartSavedProject);
+        project.log_info("Restarting saved project...");
+        return;
+    }
+
+    // Don't hijack editing shortcuts while typing inside a FeathersTextInput.
+    if focus.get().is_some_and(|e| editable.contains(e)) {
+        return;
+    }
+
+    if cmd && keys.just_pressed(KeyCode::KeyL) {
+        project.show_line_numbers = !project.show_line_numbers;
+        project.bump();
+        return;
+    }
+
+    if cmd && keys.just_pressed(KeyCode::KeyX) {
+        if let Some(script) = runtime_status
+            .as_deref()
+            .and_then(|s| s.current_script.as_deref())
+        {
+            let line = runtime_status.as_deref().and_then(|s| s.current_line);
+            project.focus_playing(script, line);
+        }
+        return;
+    }
+
+    if cmd && keys.just_pressed(KeyCode::KeyD) {
+        project.duplicate_selected_command();
+        return;
+    }
+
+    if cmd && keys.just_pressed(KeyCode::KeyZ) {
+        if shift {
+            project.redo_active();
+        } else {
+            project.undo_active();
+        }
+    }
+}
+
+fn sync_runtime_feedback(
+    runtime_status: Option<Res<RuntimeControlStatus>>,
+    mut tracker: ResMut<RuntimeFeedbackTracker>,
+    mut project: ResMut<EditorProject>,
+) {
+    let Some(status) = runtime_status else {
+        return;
+    };
+    if !status.is_changed() {
+        return;
+    }
+    let state = status.restart;
+    let diag_count = status.diagnostics.len();
+    if state == tracker.last_restart && diag_count == tracker.last_diag_count {
+        return;
+    }
+    tracker.last_restart = state;
+    tracker.last_diag_count = diag_count;
+
+    match state {
+        RestartState::Compiling => {
+            project.log_info("Compiling story scripts...");
+        }
+        RestartState::Failed => {
+            project.apply_runtime_diagnostics(&status.diagnostics, status.last_error.as_deref());
+        }
+        RestartState::Restarted | RestartState::Applying => {
+            if !status.diagnostics.is_empty() {
+                project.apply_runtime_diagnostics(&status.diagnostics, None);
+            } else if state == RestartState::Restarted {
+                project.diagnostics.clear();
+                project.log_info("Live runtime ready");
+                project.bump();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sync_toolbar_labels(
+    project: Res<EditorProject>,
+    playback: Res<ViewportPlaybackState>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
+    mut q_title: Query<
+        &mut Text,
+        (
+            With<ProjectTitleLabel>,
+            Without<PlayPauseIcon>,
+            Without<LayoutButtonIcon>,
+        ),
+    >,
+    mut q_play_icon: Query<
+        &mut Text,
+        (
+            With<PlayPauseIcon>,
+            Without<ProjectTitleLabel>,
+            Without<LayoutButtonIcon>,
+        ),
+    >,
+    mut q_layout_icon: Query<
+        &mut Text,
+        (
+            With<LayoutButtonIcon>,
+            Without<ProjectTitleLabel>,
+            Without<PlayPauseIcon>,
+        ),
+    >,
+    mut q_save_dot: Query<&mut BackgroundColor, (With<SaveDirtyDot>, Without<LogStatusDot>)>,
+    mut q_log_dot: Query<&mut BackgroundColor, (With<LogStatusDot>, Without<SaveDirtyDot>)>,
+) {
+    let dirty = project.has_dirty_documents();
+    if let Ok(mut text) = q_title.single_mut() {
+        let suffix = if dirty { " *" } else { "" };
+        let desired = format!("{}{suffix}", project.name);
+        if text.0 != desired {
+            text.0 = desired;
+        }
+    }
+    if let Ok(mut icon_text) = q_play_icon.single_mut() {
+        let desired = String::from(if playback.paused {
+            Icon::Play.unicode()
+        } else {
+            Icon::Pause.unicode()
+        });
+        if icon_text.0 != desired {
+            icon_text.0 = desired;
+        }
+    }
+    if let Ok(mut icon_text) = q_layout_icon.single_mut() {
+        let glyph = match project.layout_preset {
+            LayoutPreset::Wide => Icon::Columns3,
+            LayoutPreset::GraphFocus => Icon::Workflow,
+            LayoutPreset::ViewportFocus => Icon::AppWindow,
+        };
+        let desired = String::from(glyph.unicode());
+        if icon_text.0 != desired {
+            icon_text.0 = desired;
+        }
+    }
+    if let Ok(mut save_dot) = q_save_dot.single_mut() {
+        let color = if dirty { colors::DIRTY_DOT } else { Color::NONE };
+        if save_dot.0 != color {
+            save_dot.0 = color;
+        }
+    }
+    if let Ok(mut dot_bg) = q_log_dot.single_mut() {
+        let compile_failed =
+            runtime_status.as_deref().map(|s| s.restart) == Some(RestartState::Failed);
+        let color = if compile_failed || project.unread_errors > 0 || !project.diagnostics.is_empty()
+        {
+            colors::ERROR_RED
+        } else if project.unread_warnings > 0 {
+            colors::PAUSE_AMBER
+        } else if project.log_window_open {
+            colors::GRAPH_NODE_SELECTED_BORDER
+        } else {
+            colors::PLAY_GREEN.with_alpha(0.55)
+        };
+        if dot_bg.0 != color {
+            dot_bg.0 = color;
+        }
+    }
+}

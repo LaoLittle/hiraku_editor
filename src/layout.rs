@@ -1,0 +1,549 @@
+//! Top-level 3-column IDE layout constructed with Bevy 0.20 `bsn!` and `bevy_feathers`.
+//!
+//! Includes resizable split handles (inspired by `jackdaw_panels::split`), layout presets,
+//! and automatic `UiTargetCamera` routing so Feathers popups/dialogs render on the editor's
+//! primary window camera instead of Hiraku's offscreen `IsDefaultUiCamera`.
+
+use bevy::{
+    camera::visibility::RenderLayers,
+    feathers::{
+        constants::{fonts, size},
+        controls::{FeathersDialog, FeathersFloatingDialog, FeathersMenuPopup},
+        theme::ThemeBackgroundColor,
+        tokens,
+    },
+    input_focus::tab_navigation::TabGroup,
+    picking::{cursor::EntityCursor, hover::HoverMap},
+    prelude::*,
+    text::{FontSource, FontSourceTemplate},
+    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+};
+
+use crate::icons::LucideIconGlyph;
+use crate::model::{EditorProject, LayoutPreset};
+use crate::theme::colors;
+use crate::ui::{command_list, inspector, log_window, node_graph, toolbar, viewport};
+
+pub const EDITOR_RENDER_LAYER: usize = 31;
+
+/// Stores the primary window `Camera2d` used for all Editor UI.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct EditorCamera(pub Entity);
+
+/// Resizable split pane geometry and layout presets.
+#[derive(Resource, Clone, Debug)]
+pub struct EditorLayoutState {
+    pub left_width: f32,
+    pub right_width: f32,
+    pub viewport_ratio: f32,
+    pub viewport_maximized: bool,
+    pub active_drag: Option<SplitHandle>,
+}
+
+impl Default for EditorLayoutState {
+    fn default() -> Self {
+        Self {
+            left_width: 340.0,
+            right_width: 330.0,
+            viewport_ratio: 0.50,
+            viewport_maximized: false,
+            active_drag: None,
+        }
+    }
+}
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitHandle {
+    Left,
+    Right,
+    CenterHorizontal,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct LeftColumnPane;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct CenterColumnPane;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct RightColumnPane;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct CenterTopViewportSlot;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct CenterBottomGraphSlot;
+
+/// Lightweight hover tooltip attached to icon-only buttons.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Tooltip(pub &'static str);
+
+#[derive(Component, Default, Clone, Copy)]
+struct FloatingTooltipOverlay;
+
+#[derive(Component, Default, Clone, Copy)]
+struct FloatingTooltipLabel;
+
+pub struct EditorLayoutPlugin;
+
+impl Plugin for EditorLayoutPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<EditorLayoutState>()
+            .add_systems(Startup, setup_editor_shell)
+            .add_systems(
+                Update,
+                (
+                    attach_editor_ui_camera,
+                    attach_editor_cjk_fallback_fonts,
+                    handle_split_handle_drag,
+                    apply_layout_dimensions,
+                    update_hover_tooltip,
+                ),
+            );
+    }
+}
+
+fn setup_editor_shell(mut commands: Commands) {
+    let editor_camera = commands
+        .spawn((
+            Camera2d,
+            Camera {
+                order: 10,
+                ..default()
+            },
+            RenderLayers::layer(EDITOR_RENDER_LAYER),
+        ))
+        .id();
+    commands.insert_resource(EditorCamera(editor_camera));
+
+    commands.spawn_scene(editor_root_scene(editor_camera));
+}
+
+fn editor_root_scene(editor_camera: Entity) -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            height: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            overflow: Overflow::clip(),
+        }
+        UiTargetCamera(editor_camera)
+        TabGroup
+        ThemeBackgroundColor(tokens::WINDOW_BG)
+        Children [
+            @toolbar::toolbar_scene()
+            --
+            // Main 3-column workbench area
+            Node {
+                width: percent(100),
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_height: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Stretch,
+                padding: UiRect::all(px(6)),
+                column_gap: px(0),
+            }
+            BackgroundColor({colors::WORKSPACE_BG})
+            Children [
+                // Left column: Script tabs & Command List
+                Node {
+                    width: px(340),
+                    min_width: px(220),
+                    height: percent(100),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                }
+                LeftColumnPane
+                Children [
+                    @command_list::command_list_panel_scene()
+                ]
+                --
+                // Left | Center vertical drag splitter
+                @vertical_splitter(SplitHandle::Left)
+                --
+                // Center column: Live Game Viewport (top) + Story Flow Graph (bottom)
+                Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_width: px(280),
+                    height: percent(100),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Stretch,
+                }
+                CenterColumnPane
+                Children [
+                    Node {
+                        width: percent(100),
+                        height: percent(50),
+                        min_height: px(160),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                    }
+                    CenterTopViewportSlot
+                    Children [
+                        @viewport::viewport_panel_scene()
+                    ]
+                    --
+                    @horizontal_splitter(SplitHandle::CenterHorizontal)
+                    --
+                    Node {
+                        width: percent(100),
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_height: px(160),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                    }
+                    CenterBottomGraphSlot
+                    Children [
+                        @node_graph::node_graph_panel_scene()
+                    ]
+                ]
+                --
+                // Center | Right vertical drag splitter
+                @vertical_splitter(SplitHandle::Right)
+                --
+                // Right column: Context-sensitive Inspector
+                Node {
+                    width: px(330),
+                    min_width: px(240),
+                    height: percent(100),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                }
+                RightColumnPane
+                Children [
+                    @inspector::inspector_panel_scene()
+                ]
+            ]
+            --
+            @log_window::log_window_overlay_scene()
+            --
+            // Global hover tooltip for icon-only controls
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                display: Display::None,
+                padding: UiRect::axes(px(7), px(3)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            ZIndex(120)
+            FloatingTooltipOverlay
+            BackgroundColor({colors::WORKSPACE_BG.with_alpha(0.96)})
+            BorderColor::all(colors::PANEL_BORDER)
+            Pickable::IGNORE
+            Children [
+                Text("")
+                FloatingTooltipLabel
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: size::COMPACT_FONT,
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                Pickable::IGNORE
+            ]
+        ]
+    }
+}
+
+fn vertical_splitter(handle: SplitHandle) -> impl Scene {
+    bsn! {
+        Node {
+            width: px(6),
+            height: percent(100),
+            flex_shrink: 0.0,
+        }
+        handle
+        BackgroundColor({colors::SPLITTER_BG})
+        EntityCursor::System(SystemCursorIcon::ColResize)
+        on(on_splitter_press)
+        on(on_splitter_over)
+        on(on_splitter_out)
+    }
+}
+
+fn horizontal_splitter(handle: SplitHandle) -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            height: px(6),
+            flex_shrink: 0.0,
+        }
+        handle
+        BackgroundColor({colors::SPLITTER_BG})
+        EntityCursor::System(SystemCursorIcon::RowResize)
+        on(on_splitter_press)
+        on(on_splitter_over)
+        on(on_splitter_out)
+    }
+}
+
+fn on_splitter_press(
+    mut press: On<PointerPress>,
+    handles: Query<&SplitHandle>,
+    mut layout: ResMut<EditorLayoutState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(&handle) = handles.get(press.event_target()) {
+        layout.active_drag = Some(handle);
+        press.propagate(false);
+    }
+}
+
+fn on_splitter_over(
+    over: On<PointerOver>,
+    mut bg: Query<&mut BackgroundColor, With<SplitHandle>>,
+) {
+    if let Ok(mut color) = bg.get_mut(over.event_target()) {
+        color.0 = colors::SPLITTER_HOVER;
+    }
+}
+
+fn on_splitter_out(
+    out: On<PointerOut>,
+    layout: Res<EditorLayoutState>,
+    mut bg: Query<(&SplitHandle, &mut BackgroundColor)>,
+) {
+    if let Ok((&handle, mut color)) = bg.get_mut(out.event_target())
+        && layout.active_drag != Some(handle)
+    {
+        color.0 = colors::SPLITTER_BG;
+    }
+}
+
+fn handle_split_handle_drag(
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut layout: ResMut<EditorLayoutState>,
+    mut handles: Query<(&SplitHandle, &mut BackgroundColor)>,
+) {
+    let Some(active) = layout.active_drag else {
+        return;
+    };
+    if !mouse_buttons.pressed(MouseButton::Left) {
+        layout.active_drag = None;
+        for (_, mut color) in &mut handles {
+            color.0 = colors::SPLITTER_BG;
+        }
+        return;
+    }
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    let w = window.width().max(640.0);
+    let h = (window.height() - 46.0).max(360.0);
+
+    match active {
+        SplitHandle::Left => {
+            layout.left_width = cursor.x.clamp(220.0, (w * 0.45).max(260.0));
+        }
+        SplitHandle::Right => {
+            layout.right_width = (w - cursor.x).clamp(240.0, (w * 0.45).max(280.0));
+        }
+        SplitHandle::CenterHorizontal => {
+            let local_y = (cursor.y - 46.0).clamp(160.0, h - 160.0);
+            layout.viewport_ratio = (local_y / h).clamp(0.22, 0.78);
+        }
+    }
+}
+
+fn apply_layout_dimensions(
+    layout: Res<EditorLayoutState>,
+    project: Res<EditorProject>,
+    mut left: Query<&mut Node, (With<LeftColumnPane>, Without<RightColumnPane>, Without<CenterTopViewportSlot>, Without<CenterBottomGraphSlot>)>,
+    mut right: Query<&mut Node, (With<RightColumnPane>, Without<LeftColumnPane>, Without<CenterTopViewportSlot>, Without<CenterBottomGraphSlot>)>,
+    mut top: Query<&mut Node, (With<CenterTopViewportSlot>, Without<LeftColumnPane>, Without<RightColumnPane>, Without<CenterBottomGraphSlot>)>,
+    mut bottom: Query<&mut Node, (With<CenterBottomGraphSlot>, Without<LeftColumnPane>, Without<RightColumnPane>, Without<CenterTopViewportSlot>)>,
+    mut splitters: Query<(&SplitHandle, &mut Node), (Without<LeftColumnPane>, Without<RightColumnPane>, Without<CenterTopViewportSlot>, Without<CenterBottomGraphSlot>)>,
+) {
+    let maximized = layout.viewport_maximized || project.layout_preset == LayoutPreset::ViewportFocus;
+    let graph_focus = !layout.viewport_maximized && project.layout_preset == LayoutPreset::GraphFocus;
+
+    if let Ok(mut node) = left.single_mut() {
+        let d = if maximized { Display::None } else { Display::Flex };
+        let w = px(layout.left_width);
+        if node.display != d {
+            node.display = d;
+        }
+        if node.width != w {
+            node.width = w;
+        }
+    }
+    if let Ok(mut node) = right.single_mut() {
+        let d = if maximized { Display::None } else { Display::Flex };
+        let w = px(layout.right_width);
+        if node.display != d {
+            node.display = d;
+        }
+        if node.width != w {
+            node.width = w;
+        }
+    }
+    if let Ok(mut node) = top.single_mut() {
+        let d = if graph_focus { Display::None } else { Display::Flex };
+        let h = if maximized {
+            percent(100.0)
+        } else {
+            percent(layout.viewport_ratio * 100.0)
+        };
+        if node.display != d {
+            node.display = d;
+        }
+        if node.height != h {
+            node.height = h;
+        }
+    }
+    if let Ok(mut node) = bottom.single_mut() {
+        let d = if maximized { Display::None } else { Display::Flex };
+        if node.display != d {
+            node.display = d;
+        }
+    }
+    for (handle, mut node) in &mut splitters {
+        let d = match handle {
+            SplitHandle::Left | SplitHandle::Right => {
+                if maximized { Display::None } else { Display::Flex }
+            }
+            SplitHandle::CenterHorizontal => {
+                if maximized || graph_focus { Display::None } else { Display::Flex }
+            }
+        };
+        if node.display != d {
+            node.display = d;
+        }
+    }
+}
+
+/// Ensures any Bevy Feathers popup/dialog spawned at UI root gets `UiTargetCamera(editor_camera)`
+/// so it renders on the main window instead of Hiraku's offscreen `IsDefaultUiCamera`.
+fn attach_editor_ui_camera(
+    editor_camera: Option<Res<EditorCamera>>,
+    popups: Query<
+        Entity,
+        (
+            Or<(
+                Added<FeathersMenuPopup>,
+                Added<FeathersDialog>,
+                Added<FeathersFloatingDialog>,
+            )>,
+            Without<UiTargetCamera>,
+        ),
+    >,
+    mut commands: Commands,
+) {
+    let Some(camera) = editor_camera else {
+        return;
+    };
+    for entity in &popups {
+        commands.entity(entity).insert(UiTargetCamera(camera.0));
+    }
+}
+
+/// Appends `FontSource::system_ui()` as a fallback on every Editor UI `TextFont`
+/// so Latin text keeps Bevy Feathers' FiraSans/FiraMono while CJK script text renders crisply.
+/// Skips `LucideIconGlyph` entities so Private Use Area icon codepoints stay strictly on Lucide.
+fn attach_editor_cjk_fallback_fonts(
+    editor_camera: Option<Res<EditorCamera>>,
+    mut fonts: Query<
+        (&ComputedUiTargetCamera, &mut TextFont),
+        (
+            Or<(Changed<TextFont>, Changed<ComputedUiTargetCamera>)>,
+            Without<LucideIconGlyph>,
+        ),
+    >,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Some(camera) = editor_camera else {
+        return;
+    };
+    let mut updated = false;
+    for (target_cam, mut text_font) in &mut fonts {
+        if target_cam.get() != Some(camera.0) {
+            continue;
+        }
+        if matches!(text_font.font, FontSource::Handle(_)) {
+            let primary = std::mem::take(&mut text_font.font);
+            text_font.font = FontSource::List(vec![primary, FontSource::system_ui()]);
+            updated = true;
+        }
+    }
+    if updated {
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn update_hover_tooltip(
+    hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
+    tooltips: Query<&Tooltip>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut q_overlay: Query<&mut Node, With<FloatingTooltipOverlay>>,
+    mut q_label: Query<&mut Text, With<FloatingTooltipLabel>>,
+) {
+    let Ok(mut node) = q_overlay.single_mut() else {
+        return;
+    };
+    let hovered_tip = hover_map.values().find_map(|map| {
+        map.keys().find_map(|&ent| {
+            if let Ok(tip) = tooltips.get(ent) {
+                return Some(tip.0);
+            }
+            parents
+                .iter_ancestors(ent)
+                .find_map(|anc| tooltips.get(anc).ok().map(|t| t.0))
+        })
+    });
+
+    let Some(tip_text) = hovered_tip else {
+        if node.display != Display::None {
+            node.display = Display::None;
+        }
+        return;
+    };
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+
+    if let Ok(mut label) = q_label.single_mut()
+        && label.0 != tip_text
+    {
+        label.0 = tip_text.to_string();
+    }
+
+    let approx_w = (tip_text.len() as f32) * 6.5 + 16.0;
+    let x = (cursor.x + 12.0).min((window.width() - approx_w - 8.0).max(8.0));
+    let y = if cursor.y + 34.0 > window.height() {
+        (cursor.y - 28.0).max(8.0)
+    } else {
+        cursor.y + 18.0
+    };
+    let dl = px(x);
+    let dt = px(y);
+    if node.display != Display::Flex {
+        node.display = Display::Flex;
+    }
+    if node.left != dl {
+        node.left = dl;
+    }
+    if node.top != dt {
+        node.top = dt;
+    }
+}
