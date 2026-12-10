@@ -28,6 +28,3 @@ strip = true
 lto = true
 panic = "abort"
 codegen-units = 1
-
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/LaoLittle/hiraku.git" }
