@@ -12,7 +12,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path};
 
 use bevy::math::Vec2;
-use hiraku_script::ast::{Expr, ExprKind, Stmt};
+use hiraku_script::ast::{BinaryOp, Expr, ExprKind, Stmt};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BasicBlockKind {
+    Sequence,
+    Branch,
+    Choice,
+    Loop,
+    Exit,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphNodeKind {
@@ -22,6 +31,14 @@ pub enum GraphNodeKind {
     Folder {
         folder: String,
         scripts: Vec<String>,
+    },
+    Block {
+        script_path: String,
+        block_kind: BasicBlockKind,
+        start_line: usize,
+        end_line: usize,
+        statement_count: usize,
+        preview_lines: Vec<String>,
     },
 }
 
@@ -49,6 +66,9 @@ pub struct GraphPortData {
     /// Intermediate `story.call(...)` targets folded into this option's primary exit.
     pub via_calls: Vec<String>,
     pub is_call: bool,
+    /// True when this edge is part of a folded sequential `story.call` playlist chain
+    /// (e.g. `entry ⇢ adv01 ⇢ adv02 ⇢ ...`) and should remain visible by default.
+    pub is_sequence_chain: bool,
     pub conditional: bool,
     /// True when targeting an entry/startup script or a high-indegree hub (portal):
     /// displayed as a compact clickable badge without drawing a cluttering wire across the graph.
@@ -64,6 +84,14 @@ pub struct GraphEdge {
     pub target_script: String,
     pub conditional: bool,
     pub is_call: bool,
+    pub is_sequence_chain: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreachableCodeWarning {
+    pub path: String,
+    pub line: usize,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,6 +113,24 @@ impl StoryGraph {
 
     pub fn node_for_script(&self, script_path: &str) -> Option<&str> {
         self.script_to_node.get(script_path).map(String::as_str)
+    }
+
+    /// Returns the narrowest Script-level Basic Block node covering `line` (1-indexed).
+    pub fn block_for_line(&self, line: usize) -> Option<&str> {
+        self.nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                GraphNodeKind::Block {
+                    start_line,
+                    end_line,
+                    ..
+                } if line >= *start_line && line <= *end_line => {
+                    Some((end_line.saturating_sub(*start_line), n.id.as_str()))
+                }
+                _ => None,
+            })
+            .min_by_key(|(span_len, _)| *span_len)
+            .map(|(_, id)| id)
     }
 }
 
@@ -124,6 +170,28 @@ pub fn build_story_graph(
         .map(|(p, _)| p.clone())
         .collect();
 
+    // 1. Compute interprocedural may-return reachability and extract AST transitions up front
+    //    so Folder cards can order their inline script previews in CFG execution order.
+    let may_return = compute_script_may_return(documents);
+    let mut raw_links_by_script: BTreeMap<String, Vec<ExtractedLink>> = BTreeMap::new();
+    for path in &story_paths {
+        let src = documents.get(path).map(String::as_str).unwrap_or("");
+        let links = extract_script_links(path, src, &may_return);
+        raw_links_by_script.insert(path.clone(), links);
+    }
+
+    // Track scripts referenced from outside their own folder so CFG ordering knows true folder entries.
+    let mut externally_entered: BTreeSet<String> = BTreeSet::new();
+    for (src_path, links) in &raw_links_by_script {
+        let src_folder = nested_story_folder(src_path);
+        for link in links {
+            let dst_folder = nested_story_folder(&link.target_script);
+            if dst_folder.is_some() && dst_folder != src_folder {
+                externally_entered.insert(link.target_script.clone());
+            }
+        }
+    }
+
     // Group scripts inside nested subfolders like `scripts/route_a/day1.hks` -> folder `route_a`.
     let mut folder_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut standalone_scripts: Vec<String> = Vec::new();
@@ -139,7 +207,7 @@ pub fn build_story_graph(
     let mut nodes: Vec<GraphNodeData> = Vec::new();
     let mut script_to_node: BTreeMap<String, String> = BTreeMap::new();
 
-    // 1. Standalone script nodes.
+    // 2. Standalone script nodes.
     for path in &standalone_scripts {
         let node_id = format!("script:{path}");
         script_to_node.insert(path.clone(), node_id.clone());
@@ -154,9 +222,14 @@ pub fn build_story_graph(
         });
     }
 
-    // 2. Folder group nodes.
-    for (folder, mut scripts) in folder_groups {
-        scripts.sort();
+    // 3. Folder group nodes (scripts ordered by cycle-safe CFG execution order).
+    for (folder, raw_scripts) in folder_groups {
+        let scripts = order_folder_scripts_by_cfg(
+            raw_scripts,
+            &raw_links_by_script,
+            &externally_entered,
+            startup_script,
+        );
         let node_id = format!("folder:{folder}");
         for s in &scripts {
             script_to_node.insert(s.clone(), node_id.clone());
@@ -172,14 +245,7 @@ pub fn build_story_graph(
         });
     }
 
-    // 3. Extract AST transitions for every story script.
     let mut edges: Vec<GraphEdge> = Vec::new();
-    let mut raw_links_by_script: BTreeMap<String, Vec<ExtractedLink>> = BTreeMap::new();
-    for path in &story_paths {
-        let src = documents.get(path).map(String::as_str).unwrap_or("");
-        let links = extract_script_links(path, src);
-        raw_links_by_script.insert(path.clone(), links);
-    }
 
     // Identify entry scripts (startup script, any direct unconditional target of startup,
     // and scripts named `entry.hks`). Transitions targeting these render as compact `goto entry`
@@ -216,6 +282,7 @@ pub fn build_story_graph(
         let member_scripts: Vec<&str> = match &node.kind {
             GraphNodeKind::Script { path } => vec![path.as_str()],
             GraphNodeKind::Folder { scripts, .. } => scripts.iter().map(String::as_str).collect(),
+            GraphNodeKind::Block { script_path, .. } => vec![script_path.as_str()],
         };
         for script_path in member_scripts {
             if let Some(links) = raw_links_by_script.get(script_path) {
@@ -243,6 +310,7 @@ pub fn build_story_graph(
         let member_scripts: Vec<String> = match &node.kind {
             GraphNodeKind::Script { path } => vec![path.clone()],
             GraphNodeKind::Folder { scripts, .. } => scripts.clone(),
+            GraphNodeKind::Block { script_path, .. } => vec![script_path.clone()],
         };
         let mut seen_dedup: BTreeSet<(String, String, Option<String>, bool)> = BTreeSet::new();
 
@@ -287,6 +355,7 @@ pub fn build_story_graph(
                         condition_summary: link.condition.clone(),
                         via_calls: link.via_calls.clone(),
                         is_call: link.is_call,
+                        is_sequence_chain: false,
                         conditional,
                         is_entry_target,
                     });
@@ -300,6 +369,7 @@ pub fn build_story_graph(
                             target_script: link.target_script.clone(),
                             conditional,
                             is_call: link.is_call,
+                            is_sequence_chain: false,
                         });
                     }
                 }
@@ -326,12 +396,14 @@ pub fn build_story_graph(
 }
 
 /// Builds a Level-2 drill-down Story Graph for a single route folder (e.g. `Home > RouteA`),
-/// expanding all scripts inside that folder into standalone script cards with internal edges
-/// and compact external target badges.
+/// expanding all scripts inside that folder into standalone script cards with internal edges,
+/// sequential `story.call` playlist chains (`entry ⇢ adv01 ⇢ adv02 ⇢ ...`), and compact
+/// external target badges.
 pub fn build_folder_subgraph(
     documents: &BTreeMap<String, String>,
     folder: &str,
     startup_script: &str,
+    may_return: &BTreeMap<String, bool>,
 ) -> StoryGraph {
     let mut member_scripts: Vec<String> = documents
         .keys()
@@ -346,9 +418,11 @@ pub fn build_folder_subgraph(
 
     let mut nodes = Vec::new();
     let mut script_to_node = BTreeMap::new();
+    let mut script_to_idx = BTreeMap::new();
     for path in &member_scripts {
         let node_id = format!("script:{path}");
         script_to_node.insert(path.clone(), node_id.clone());
+        script_to_idx.insert(path.clone(), nodes.len());
         let src = documents.get(path).map(String::as_str).unwrap_or("");
         nodes.push(GraphNodeData {
             id: node_id,
@@ -360,15 +434,100 @@ pub fn build_folder_subgraph(
         });
     }
 
+    // Extract reachable links per member script once so we can fold sequential `story.call` runs
+    // cleanly before creating edges.
+    let mut links_by_script: BTreeMap<String, Vec<ExtractedLink>> = BTreeMap::new();
+    for path in &member_scripts {
+        let src = documents.get(path).map(String::as_str).unwrap_or("");
+        links_by_script.insert(path.clone(), extract_script_links(path, src, may_return));
+    }
+
+    // Option A: Fold consecutive unconditional in-folder `story.call(S1); story.call(S2); ...`
+    // sequences into a clean linear execution chain (`driver ⇢ S1 ⇢ S2 ⇢ ... ⇢ Sk`) instead of
+    // a cluttered 1-to-N star explosion.
+    // Note: because `extract_script_links` already stops after any non-returning `story.call`
+    // (`may_return[target] == false`), the chain stops accurately at diverging callees.
+    struct ChainHop {
+        from_script: String,
+        to_script: String,
+        step_label: String,
+    }
+    let mut folded_star_calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut chain_hops: Vec<ChainHop> = Vec::new();
+    for path in &member_scripts {
+        let Some(links) = links_by_script.get(path) else {
+            continue;
+        };
+        let mut idx = 0usize;
+        while idx < links.len() {
+            // Collect a maximal contiguous run of unconditional in-folder `story.call` links.
+            let mut run: Vec<String> = Vec::new();
+            let mut seen_in_run: BTreeSet<String> = BTreeSet::new();
+            while idx < links.len() {
+                let link = &links[idx];
+                if link.is_call
+                    && link.condition.is_none()
+                    && link.target_script != *path
+                    && link.target_script != startup_script
+                    && script_to_node.contains_key(&link.target_script)
+                    && seen_in_run.insert(link.target_script.clone())
+                {
+                    run.push(link.target_script.clone());
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if run.len() >= 2 {
+                let driver_label = display_script_name(path);
+                let suppressed = folded_star_calls.entry(path.clone()).or_default();
+                for target in &run {
+                    suppressed.insert(target.clone());
+                }
+                // Connect driver -> first scene, then each scene -> next scene in call order.
+                chain_hops.push(ChainHop {
+                    from_script: path.clone(),
+                    to_script: run[0].clone(),
+                    step_label: format!("#1 ({driver_label})"),
+                });
+                for step in 0..run.len() - 1 {
+                    let from_s = &run[step];
+                    let to_s = &run[step + 1];
+                    // If `from_s` already explicitly `goto`s `to_s`, don't duplicate it with a chain hop.
+                    let already_gotos = links_by_script.get(from_s).is_some_and(|fl| {
+                        fl.iter().any(|l| !l.is_call && l.target_script == *to_s)
+                    });
+                    if !already_gotos {
+                        chain_hops.push(ChainHop {
+                            from_script: from_s.clone(),
+                            to_script: to_s.clone(),
+                            step_label: format!("#{} ({driver_label})", step + 2),
+                        });
+                    }
+                }
+            } else if run.is_empty() {
+                idx += 1;
+            }
+        }
+    }
+
     let mut edges = Vec::new();
     for node in &mut nodes {
         let GraphNodeKind::Script { path } = &node.kind else {
             continue;
         };
-        let src = documents.get(path).map(String::as_str).unwrap_or("");
-        let links = extract_script_links(path, src);
+        let Some(links) = links_by_script.get(path) else {
+            continue;
+        };
+        let suppressed = folded_star_calls.get(path);
         let mut seen = BTreeSet::new();
         for link in links {
+            if link.is_call
+                && link.condition.is_none()
+                && suppressed.is_some_and(|s| s.contains(&link.target_script))
+            {
+                continue;
+            }
             let dedup_key = (
                 link.target_script.clone(),
                 link.condition.clone(),
@@ -396,6 +555,7 @@ pub fn build_folder_subgraph(
                 condition_summary: link.condition.clone(),
                 via_calls: link.via_calls.clone(),
                 is_call: link.is_call,
+                is_sequence_chain: false,
                 conditional,
                 is_entry_target,
             });
@@ -405,12 +565,48 @@ pub fn build_folder_subgraph(
                     source_node_id: node.id.clone(),
                     source_port_index: port_index,
                     target_node_id,
-                    target_script: link.target_script,
+                    target_script: link.target_script.clone(),
                     conditional,
                     is_call: link.is_call,
+                    is_sequence_chain: false,
                 });
             }
         }
+    }
+
+    // Materialize folded sequential `story.call` chain hops onto their source cards.
+    for hop in chain_hops {
+        let Some(&from_idx) = script_to_idx.get(&hop.from_script) else {
+            continue;
+        };
+        let Some(target_node_id) = script_to_node.get(&hop.to_script).cloned() else {
+            continue;
+        };
+        let node = &mut nodes[from_idx];
+        let port_index = node.outgoing_ports.len();
+        node.outgoing_ports.push(GraphPortData {
+            port_index,
+            source_script: hop.from_script,
+            target_script: hop.to_script.clone(),
+            target_node_id: target_node_id.clone(),
+            target_label: compact_target_label(&hop.to_script),
+            condition_summary: Some(hop.step_label),
+            via_calls: Vec::new(),
+            is_call: true,
+            is_sequence_chain: true,
+            conditional: false,
+            is_entry_target: false,
+        });
+        edges.push(GraphEdge {
+            id: edges.len(),
+            source_node_id: node.id.clone(),
+            source_port_index: port_index,
+            target_node_id,
+            target_script: hop.to_script,
+            conditional: false,
+            is_call: true,
+            is_sequence_chain: true,
+        });
     }
 
     // Prefer an explicit `entry.hks` inside the folder, then a script with 0 internal
@@ -439,6 +635,823 @@ pub fn build_folder_subgraph(
     };
     compute_auto_layout(&mut graph, root_script);
     graph
+}
+
+/// Builds a Level-3 Semantic Basic Block / Control-Flow Graph for a single `.hks` script.
+///
+/// - Linear sequences of commands merge into compact `Sequence` blocks with line ranges & previews.
+/// - `choice { option(...) { ... } }`, `if / else if / else`, and `while` form structured branch/loop
+///   blocks with converging edges into subsequent statements.
+/// - When `expand_all_ifs == false`, small pure-state `if` blocks (<= 3 inner statements with no
+///   dialogue, choice, loop, or navigation) stay folded inside their enclosing `Sequence` block so
+///   real-world scripts stay readable instead of exploding into tiny flag-check boxes.
+pub fn build_script_cfg_graph(
+    script_path: &str,
+    source: &str,
+    expand_all_ifs: bool,
+    may_return: &BTreeMap<String, bool>,
+) -> StoryGraph {
+    let mut builder = ScriptCfgBuilder::new(script_path, source, expand_all_ifs, may_return);
+    match hiraku_script::parse_program(source) {
+        Ok(program) => {
+            if program.statements.is_empty() {
+                builder.push_empty_placeholder("Empty script");
+            } else {
+                let _exits = builder.build_stmts(&program.statements, Vec::new());
+                if builder.nodes.is_empty() {
+                    builder.push_empty_placeholder("No executable statements");
+                }
+            }
+        }
+        Err(_) => {
+            builder.push_empty_placeholder("Parse error — switch to Code view to inspect");
+        }
+    }
+
+    let mut graph = StoryGraph {
+        nodes: builder.nodes,
+        edges: builder.edges,
+        script_to_node: BTreeMap::new(),
+    };
+    compute_auto_layout(&mut graph, script_path);
+    graph
+}
+
+struct CfgLineIndex {
+    starts: Vec<usize>,
+}
+
+impl CfgLineIndex {
+    fn new(source: &str) -> Self {
+        let mut starts = vec![0usize];
+        for (i, &b) in source.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        Self { starts }
+    }
+
+    fn line_at(&self, byte_offset: usize) -> usize {
+        self.starts.partition_point(|&s| s <= byte_offset).max(1)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingExit {
+    from_node: usize,
+    label: String,
+    condition: Option<String>,
+    conditional: bool,
+    is_call: bool,
+}
+
+struct ScriptCfgBuilder<'a> {
+    script_path: &'a str,
+    source: &'a str,
+    lines: CfgLineIndex,
+    expand_all_ifs: bool,
+    may_return: &'a BTreeMap<String, bool>,
+    nodes: Vec<GraphNodeData>,
+    edges: Vec<GraphEdge>,
+    seq_counter: usize,
+    branch_counter: usize,
+    choice_counter: usize,
+    loop_counter: usize,
+}
+
+impl<'a> ScriptCfgBuilder<'a> {
+    fn new(
+        script_path: &'a str,
+        source: &'a str,
+        expand_all_ifs: bool,
+        may_return: &'a BTreeMap<String, bool>,
+    ) -> Self {
+        Self {
+            script_path,
+            source,
+            lines: CfgLineIndex::new(source),
+            expand_all_ifs,
+            may_return,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            seq_counter: 0,
+            branch_counter: 0,
+            choice_counter: 0,
+            loop_counter: 0,
+        }
+    }
+
+    fn push_empty_placeholder(&mut self, desc: &str) {
+        self.nodes.push(GraphNodeData {
+            id: "block:0".to_string(),
+            title: display_script_name(self.script_path),
+            description: desc.to_string(),
+            kind: GraphNodeKind::Block {
+                script_path: self.script_path.to_string(),
+                block_kind: BasicBlockKind::Sequence,
+                start_line: 1,
+                end_line: 1,
+                statement_count: 0,
+                preview_lines: Vec::new(),
+            },
+            position: Vec2::ZERO,
+            outgoing_ports: Vec::new(),
+        });
+    }
+
+    fn add_block(
+        &mut self,
+        title: String,
+        description: String,
+        block_kind: BasicBlockKind,
+        start_line: usize,
+        end_line: usize,
+        statement_count: usize,
+        preview_lines: Vec<String>,
+    ) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(GraphNodeData {
+            id: format!("block:{idx}"),
+            title,
+            description,
+            kind: GraphNodeKind::Block {
+                script_path: self.script_path.to_string(),
+                block_kind,
+                start_line,
+                end_line: end_line.max(start_line),
+                statement_count,
+                preview_lines,
+            },
+            position: Vec2::ZERO,
+            outgoing_ports: Vec::new(),
+        });
+        idx
+    }
+
+    fn connect_exit(&mut self, exit: PendingExit, target_node: usize) {
+        let source_node_id = self.nodes[exit.from_node].id.clone();
+        let target_node_id = self.nodes[target_node].id.clone();
+        let port_index = self.nodes[exit.from_node].outgoing_ports.len();
+        self.nodes[exit.from_node]
+            .outgoing_ports
+            .push(GraphPortData {
+                port_index,
+                source_script: self.script_path.to_string(),
+                target_script: target_node_id.clone(),
+                target_node_id: target_node_id.clone(),
+                target_label: exit.label,
+                condition_summary: exit.condition,
+                via_calls: Vec::new(),
+                is_call: exit.is_call,
+                is_sequence_chain: false,
+                conditional: exit.conditional,
+                is_entry_target: false,
+            });
+        self.edges.push(GraphEdge {
+            id: self.edges.len(),
+            source_node_id,
+            source_port_index: port_index,
+            target_node_id: target_node_id.clone(),
+            target_script: target_node_id,
+            conditional: exit.conditional,
+            is_call: exit.is_call,
+            is_sequence_chain: false,
+        });
+    }
+
+    fn connect_all(&mut self, incoming: Vec<PendingExit>, target_node: usize) {
+        for exit in incoming {
+            self.connect_exit(exit, target_node);
+        }
+    }
+
+    fn add_external_portal(
+        &mut self,
+        node_idx: usize,
+        target_script: String,
+        is_call: bool,
+        condition: Option<String>,
+    ) {
+        let already = self.nodes[node_idx].outgoing_ports.iter().any(|p| {
+            p.is_entry_target && p.target_script == target_script && p.is_call == is_call
+        });
+        if already {
+            return;
+        }
+        let port_index = self.nodes[node_idx].outgoing_ports.len();
+        let label = compact_target_label(&target_script);
+        self.nodes[node_idx].outgoing_ports.push(GraphPortData {
+            port_index,
+            source_script: self.script_path.to_string(),
+            target_script: target_script.clone(),
+            target_node_id: format!("external:{target_script}"),
+            target_label: label,
+            condition_summary: condition,
+            via_calls: Vec::new(),
+            is_call,
+            is_sequence_chain: false,
+            conditional: false,
+            is_entry_target: true,
+        });
+    }
+
+    fn build_stmts(&mut self, stmts: &[Stmt], mut incoming: Vec<PendingExit>) -> Vec<PendingExit> {
+        let mut idx = 0usize;
+        while idx < stmts.len() {
+            // 1. Check if this statement is a structured control-flow split (`choice`, `if`, `while`).
+            if let Some(choice_info) = extract_choice_stmt(&stmts[idx]) {
+                let (span_start, span_end) = stmt_byte_span(&stmts[idx]);
+                let start_line = self.lines.line_at(span_start);
+                let end_line = self.lines.line_at(span_end.saturating_sub(1).max(span_start));
+                self.choice_counter += 1;
+                let title = if choice_info.prompt.is_empty() {
+                    format!("Choice #{}", self.choice_counter)
+                } else {
+                    format!("Choice: {}", truncate_cfg_text(&choice_info.prompt, 22))
+                };
+                let desc = format!(
+                    "L{start_line}–L{end_line} · {} options",
+                    choice_info.options.len()
+                );
+                let choice_node = self.add_block(
+                    title,
+                    desc,
+                    BasicBlockKind::Choice,
+                    start_line,
+                    end_line,
+                    choice_info.options.len(),
+                    Vec::new(),
+                );
+                self.connect_all(incoming, choice_node);
+
+                let mut merged_exits = Vec::new();
+                for opt in choice_info.options {
+                    let opt_label = truncate_cfg_text(&opt.label, 24);
+                    let opt_entry = PendingExit {
+                        from_node: choice_node,
+                        label: opt_label,
+                        condition: opt.enable.map(|e| format!("if {e}")),
+                        conditional: true,
+                        is_call: false,
+                    };
+                    if opt.body.is_empty() {
+                        merged_exits.push(opt_entry);
+                    } else {
+                        let body_exits = self.build_stmts(opt.body, vec![opt_entry]);
+                        merged_exits.extend(body_exits);
+                    }
+                }
+                incoming = merged_exits;
+                idx += 1;
+                continue;
+            }
+
+            if let Stmt::If {
+                condition,
+                then_block,
+                else_block,
+                span,
+            } = &stmts[idx]
+                && (self.expand_all_ifs || !is_micro_if(then_block, else_block.as_ref()))
+            {
+                let start_line = self.lines.line_at(span.start);
+                let end_line = self.lines.line_at(span.end.saturating_sub(1).max(span.start));
+                let cond_str = slice_trimmed(self.source, condition.span.start..condition.span.end);
+                self.branch_counter += 1;
+                let title = format!("If #{}", self.branch_counter);
+                let desc = format!("L{start_line}–L{end_line}");
+                let preview = vec![format!("if {}", truncate_cfg_text(&cond_str, 34))];
+                let branch_node = self.add_block(
+                    title,
+                    desc,
+                    BasicBlockKind::Branch,
+                    start_line,
+                    end_line,
+                    1,
+                    preview,
+                );
+                self.connect_all(incoming, branch_node);
+
+                // Flatten `if / else if / else` chain onto this Branch node's outgoing ports.
+                let mut merged_exits = Vec::new();
+                let mut cur_cond = cond_str;
+                let mut cur_then: &[Stmt] = &then_block.statements;
+                let mut cur_else: Option<&hiraku_script::ast::Block> = else_block.as_ref();
+                let mut arm_idx = 0usize;
+
+                loop {
+                    let arm_label = if arm_idx == 0 {
+                        "then".to_string()
+                    } else {
+                        format!("else if #{arm_idx}")
+                    };
+                    let arm_entry = PendingExit {
+                        from_node: branch_node,
+                        label: arm_label,
+                        condition: Some(truncate_cfg_text(&cur_cond, 30)),
+                        conditional: true,
+                        is_call: false,
+                    };
+                    if cur_then.is_empty() {
+                        merged_exits.push(arm_entry);
+                    } else {
+                        let arm_exits = self.build_stmts(cur_then, vec![arm_entry]);
+                        merged_exits.extend(arm_exits);
+                    }
+
+                    match cur_else {
+                        Some(eb)
+                            if eb.statements.len() == 1
+                                && matches!(eb.statements[0], Stmt::If { .. }) =>
+                        {
+                            if let Stmt::If {
+                                condition: nc,
+                                then_block: nt,
+                                else_block: ne,
+                                ..
+                            } = &eb.statements[0]
+                            {
+                                cur_cond = slice_trimmed(self.source, nc.span.start..nc.span.end);
+                                cur_then = &nt.statements;
+                                cur_else = ne.as_ref();
+                                arm_idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        Some(eb) => {
+                            let else_entry = PendingExit {
+                                from_node: branch_node,
+                                label: "else".to_string(),
+                                condition: None,
+                                conditional: true,
+                                is_call: false,
+                            };
+                            if eb.statements.is_empty() {
+                                merged_exits.push(else_entry);
+                            } else {
+                                let else_exits =
+                                    self.build_stmts(&eb.statements, vec![else_entry]);
+                                merged_exits.extend(else_exits);
+                            }
+                            break;
+                        }
+                        None => {
+                            // No `else` clause: false path falls through to next statement.
+                            merged_exits.push(PendingExit {
+                                from_node: branch_node,
+                                label: "else (skip)".to_string(),
+                                condition: None,
+                                conditional: true,
+                                is_call: false,
+                            });
+                            break;
+                        }
+                    }
+                }
+
+                incoming = merged_exits;
+                idx += 1;
+                continue;
+            }
+
+            if let Stmt::While {
+                condition,
+                body,
+                span,
+            } = &stmts[idx]
+            {
+                let start_line = self.lines.line_at(span.start);
+                let end_line = self.lines.line_at(span.end.saturating_sub(1).max(span.start));
+                let cond_str = slice_trimmed(self.source, condition.span.start..condition.span.end);
+                let is_infinite = matches!(condition.kind, ExprKind::Bool(true));
+                self.loop_counter += 1;
+                let loop_node = self.add_block(
+                    format!("Loop #{}", self.loop_counter),
+                    format!("L{start_line}–L{end_line}"),
+                    BasicBlockKind::Loop,
+                    start_line,
+                    end_line,
+                    body.statements.len(),
+                    vec![format!("while {}", truncate_cfg_text(&cond_str, 32))],
+                );
+                self.connect_all(incoming, loop_node);
+
+                let body_entry = PendingExit {
+                    from_node: loop_node,
+                    label: "body".to_string(),
+                    condition: (!is_infinite).then(|| truncate_cfg_text(&cond_str, 28)),
+                    conditional: true,
+                    is_call: false,
+                };
+                if !body.statements.is_empty() {
+                    let body_exits = self.build_stmts(&body.statements, vec![body_entry]);
+                    for mut back in body_exits {
+                        back.label = "repeat".to_string();
+                        back.conditional = true;
+                        back.is_call = true;
+                        self.connect_exit(back, loop_node);
+                    }
+                }
+
+                incoming = if is_infinite {
+                    Vec::new()
+                } else {
+                    vec![PendingExit {
+                        from_node: loop_node,
+                        label: "exit loop".to_string(),
+                        condition: None,
+                        conditional: true,
+                        is_call: false,
+                    }]
+                };
+                idx += 1;
+                continue;
+            }
+
+            // 2. Accumulate a maximal linear Sequence block until the next control-flow split or terminator.
+            let seq_start_idx = idx;
+            let mut seq_terminated = false;
+            let mut external_links: Vec<(String, bool)> = Vec::new();
+            let mut previews: Vec<String> = Vec::new();
+            let mut start_line = usize::MAX;
+            let mut end_line = 0usize;
+
+            while idx < stmts.len() {
+                let s = &stmts[idx];
+                if extract_choice_stmt(s).is_some()
+                    || matches!(s, Stmt::While { .. })
+                    || matches!(
+                        s,
+                        Stmt::If {
+                            then_block,
+                            else_block,
+                            ..
+                        } if self.expand_all_ifs || !is_micro_if(then_block, else_block.as_ref())
+                    )
+                {
+                    break;
+                }
+
+                let (b_start, b_end) = stmt_byte_span(s);
+                start_line = start_line.min(self.lines.line_at(b_start));
+                end_line = end_line.max(self.lines.line_at(b_end.saturating_sub(1).max(b_start)));
+
+                if previews.len() < 3
+                    && let Some(summary) = summarize_cfg_stmt(self.source, s)
+                {
+                    previews.push(summary);
+                }
+
+                let mut stmt_links = Vec::new();
+                let mut conds = Vec::new();
+                walk_stmt_links(
+                    self.script_path,
+                    self.source,
+                    s,
+                    self.may_return,
+                    &mut conds,
+                    &mut stmt_links,
+                );
+                let mut hit_diverging = false;
+                for link in stmt_links {
+                    if !link.is_call
+                        || (link.condition.is_none()
+                            && self.may_return.get(&link.target_script) == Some(&false))
+                    {
+                        hit_diverging = true;
+                    }
+                    external_links.push((link.target_script, link.is_call));
+                }
+
+                idx += 1;
+                if hit_diverging || matches!(s, Stmt::Return { .. }) {
+                    seq_terminated = true;
+                    break;
+                }
+            }
+
+            let stmt_count = idx - seq_start_idx;
+            if stmt_count == 0 {
+                idx += 1;
+                continue;
+            }
+            if start_line == usize::MAX {
+                start_line = 1;
+                end_line = 1;
+            }
+
+            self.seq_counter += 1;
+            let block_kind = if seq_terminated {
+                BasicBlockKind::Exit
+            } else {
+                BasicBlockKind::Sequence
+            };
+            let title = if seq_terminated {
+                format!("Exit Block #{}", self.seq_counter)
+            } else {
+                format!("Block #{}", self.seq_counter)
+            };
+            let desc = if start_line == end_line {
+                format!("L{start_line} · {stmt_count} stmt(s)")
+            } else {
+                format!("L{start_line}–L{end_line} · {stmt_count} stmts")
+            };
+            let seq_node = self.add_block(
+                title,
+                desc,
+                block_kind,
+                start_line,
+                end_line,
+                stmt_count,
+                previews,
+            );
+            self.connect_all(incoming, seq_node);
+
+            for (target_script, is_call) in external_links {
+                self.add_external_portal(seq_node, target_script, is_call, None);
+            }
+
+            incoming = if seq_terminated {
+                Vec::new()
+            } else {
+                vec![PendingExit {
+                    from_node: seq_node,
+                    label: "next".to_string(),
+                    condition: None,
+                    conditional: false,
+                    is_call: false,
+                }]
+            };
+        }
+
+        incoming
+    }
+}
+
+struct ChoiceCfgOption<'a> {
+    label: String,
+    enable: Option<String>,
+    body: &'a [Stmt],
+}
+
+struct ChoiceCfgInfo<'a> {
+    prompt: String,
+    options: Vec<ChoiceCfgOption<'a>>,
+}
+
+fn extract_choice_stmt<'a>(stmt: &'a Stmt) -> Option<ChoiceCfgInfo<'a>> {
+    let Stmt::Expr(expr) = stmt else {
+        return None;
+    };
+    let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block: Some(block),
+        ..
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if expr_callee_name(callee) != "choice" {
+        return None;
+    }
+    let prompt = arguments
+        .first()
+        .and_then(|a| match &a.value.kind {
+            ExprKind::String { value, .. } => Some(value.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut options = Vec::new();
+    for s in &block.statements {
+        if let Some(opt) = extract_choice_option_stmt(s) {
+            options.push(opt);
+        }
+    }
+    Some(ChoiceCfgInfo { prompt, options })
+}
+
+fn extract_choice_option_stmt<'a>(stmt: &'a Stmt) -> Option<ChoiceCfgOption<'a>> {
+    let Stmt::Expr(expr) = stmt else {
+        return None;
+    };
+    let mut cur = expr;
+    let mut enable = None;
+    loop {
+        if let ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block,
+            ..
+        } = &cur.kind
+        {
+            if let ExprKind::Member { object, name } = &callee.kind {
+                if name.as_str() == "enable"
+                    && let Some(arg) = arguments.first()
+                {
+                    if let ExprKind::Ident(id) = &arg.value.kind {
+                        enable = Some(id.clone());
+                    } else {
+                        enable = Some("cond".to_string());
+                    }
+                }
+                cur = object;
+                continue;
+            }
+            if expr_callee_name(callee) == "option" {
+                let label = arguments
+                    .first()
+                    .and_then(|a| match &a.value.kind {
+                        ExprKind::String { value, .. } => Some(value.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Option".to_string());
+                let body: &'a [Stmt] = trailing_block
+                    .as_ref()
+                    .map(|b| b.statements.as_slice())
+                    .unwrap_or(&[]);
+                return Some(ChoiceCfgOption {
+                    label,
+                    enable,
+                    body,
+                });
+            }
+        }
+        return None;
+    }
+}
+
+/// Returns true when an `if` block is a tiny state/variable-only check (<= 3 statements,
+/// no dialogue, choice, loop, goto, call, or return) that should stay folded into its
+/// surrounding Sequence block unless `expand_all_ifs` is enabled.
+fn is_micro_if(
+    then_block: &hiraku_script::ast::Block,
+    else_block: Option<&hiraku_script::ast::Block>,
+) -> bool {
+    let mut count = 0usize;
+    if !is_micro_stmts(&then_block.statements, &mut count) {
+        return false;
+    }
+    if let Some(eb) = else_block
+        && !is_micro_stmts(&eb.statements, &mut count)
+    {
+        return false;
+    }
+    count <= 3
+}
+
+fn is_micro_stmts(stmts: &[Stmt], count: &mut usize) -> bool {
+    for s in stmts {
+        *count += 1;
+        if *count > 3 {
+            return false;
+        }
+        match s {
+            Stmt::While { .. } | Stmt::Return { .. } | Stmt::Function { .. } => return false,
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                if !is_micro_stmts(&then_block.statements, count) {
+                    return false;
+                }
+                if let Some(eb) = else_block
+                    && !is_micro_stmts(&eb.statements, count)
+                {
+                    return false;
+                }
+            }
+            Stmt::Expr(expr) => {
+                if expr_is_narrative_or_nav(expr) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn expr_is_narrative_or_nav(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::String { .. } => true,
+        ExprKind::Binary {
+            op: BinaryOp::Colon,
+            ..
+        } => true,
+        ExprKind::Call {
+            callee,
+            trailing_block,
+            ..
+        } => {
+            let name = expr_callee_name(callee);
+            if matches!(
+                name.as_str(),
+                "story.goto" | "story.call" | "choice" | "option" | "ui.open"
+            ) {
+                return true;
+            }
+            if let Some(blk) = trailing_block {
+                let mut dummy = 0;
+                if !is_micro_stmts(&blk.statements, &mut dummy) {
+                    return true;
+                }
+            }
+            if let ExprKind::Member { object, .. } = &callee.kind {
+                return expr_is_narrative_or_nav(object);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn stmt_byte_span(stmt: &Stmt) -> (usize, usize) {
+    match stmt {
+        Stmt::Return { span, .. }
+        | Stmt::Property { span, .. }
+        | Stmt::Extend { span, .. }
+        | Stmt::Protocol { span, .. }
+        | Stmt::Import { span, .. }
+        | Stmt::Enum { span, .. }
+        | Stmt::Struct { span, .. }
+        | Stmt::TypeAlias { span, .. }
+        | Stmt::Function { span, .. }
+        | Stmt::Let { span, .. }
+        | Stmt::Global { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. } => (span.start, span.end),
+        Stmt::Expr(e) => (e.span.start, e.span.end),
+    }
+}
+
+fn summarize_cfg_stmt(source: &str, stmt: &Stmt) -> Option<String> {
+    match stmt {
+        Stmt::Expr(expr) => match &expr.kind {
+            ExprKind::Binary {
+                left,
+                op: BinaryOp::Colon,
+                right,
+            } => {
+                let spk = match &left.kind {
+                    ExprKind::String { value, .. } => value.trim().to_string(),
+                    _ => slice_trimmed(source, left.span.start..left.span.end),
+                };
+                let txt = match &right.kind {
+                    ExprKind::String { value, .. } => value.clone(),
+                    _ => slice_trimmed(source, right.span.start..right.span.end),
+                };
+                if spk.is_empty() {
+                    Some(format!("\"{}\"", truncate_cfg_text(&txt, 30)))
+                } else {
+                    Some(format!("{spk}: {}", truncate_cfg_text(&txt, 24)))
+                }
+            }
+            ExprKind::String { value, .. } => {
+                Some(format!("\"{}\"", truncate_cfg_text(value, 32)))
+            }
+            _ => {
+                let raw = slice_trimmed(source, expr.span.start..expr.span.end);
+                let first = raw.lines().next().unwrap_or("").trim();
+                (!first.is_empty()).then(|| truncate_cfg_text(first, 34))
+            }
+        },
+        Stmt::Let { name, .. } => Some(format!("let {name} = ...")),
+        Stmt::Assign { target, .. } => {
+            let t = slice_trimmed(source, target.span.start..target.span.end);
+            Some(format!("{} = ...", truncate_cfg_text(&t, 26)))
+        }
+        Stmt::If { condition, .. } => {
+            let c = slice_trimmed(source, condition.span.start..condition.span.end);
+            Some(format!("if {}", truncate_cfg_text(&c, 30)))
+        }
+        Stmt::Return { .. } => Some("return".to_string()),
+        _ => None,
+    }
+}
+
+fn slice_trimmed(source: &str, span: std::ops::Range<usize>) -> String {
+    source
+        .get(span)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn truncate_cfg_text(s: &str, max_chars: usize) -> String {
+    let single = s.lines().next().unwrap_or("").trim();
+    let mut chars = single.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
 }
 
 /// Computes a Sugiyama-style left-to-right layered DAG layout starting from `startup_script`,
@@ -792,6 +1805,9 @@ pub fn compute_auto_layout(graph: &mut StoryGraph, startup_script: &str) {
                     let preview_rows = scripts.len().min(6) + usize::from(scripts.len() > 6);
                     78.0 + preview_rows as f32 * 30.0 + visible_ports as f32 * 40.0
                 }
+                GraphNodeKind::Block { preview_lines, .. } => {
+                    78.0 + preview_lines.len() as f32 * 18.0 + visible_ports as f32 * 38.0
+                }
             }
         })
         .collect();
@@ -860,7 +1876,473 @@ pub fn compute_auto_layout(graph: &mut StoryGraph, startup_script: &str) {
     }
 }
 
-fn extract_script_links(script_path: &str, source: &str) -> Vec<ExtractedLink> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockOutcome {
+    can_fallthrough: bool,
+    can_return: bool,
+}
+
+impl BlockOutcome {
+    const NORMAL: Self = Self {
+        can_fallthrough: true,
+        can_return: false,
+    };
+    const DIVERGE: Self = Self {
+        can_fallthrough: false,
+        can_return: false,
+    };
+    const RETURN: Self = Self {
+        can_fallthrough: false,
+        can_return: true,
+    };
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            can_fallthrough: self.can_fallthrough || other.can_fallthrough,
+            can_return: self.can_return || other.can_return,
+        }
+    }
+}
+
+/// Computes interprocedural `may_return[script]` across all story scripts using a
+/// greatest-fixed-point pass.
+///
+/// In Hiraku's runtime (`command_runtime.rs`), `story.goto(...)` replaces the entire
+/// `StoryRuntime` and its call stack — it NEVER returns to any caller on the call stack.
+/// Therefore a script has `may_return == false` iff EVERY static control-flow path through
+/// that script diverges via `story.goto(...)` (or via calling another non-returning script).
+pub fn compute_script_may_return(documents: &BTreeMap<String, String>) -> BTreeMap<String, bool> {
+    let mut may_return: BTreeMap<String, bool> = BTreeMap::new();
+    let mut parsed_nav_scripts: Vec<(String, hiraku_script::ast::Program)> = Vec::new();
+
+    for (path, src) in documents {
+        if !path.ends_with(".hks") || hiraku_ui::is_ui_source_path(path) || is_library_module(src) {
+            continue;
+        }
+        may_return.insert(path.clone(), true);
+        if (src.contains("story.goto") || src.contains("story.call") || src.contains("while"))
+            && let Ok(program) = hiraku_script::parse_program(src)
+        {
+            parsed_nav_scripts.push((path.clone(), program));
+        }
+    }
+
+    for _ in 0..16 {
+        let mut changed = false;
+        for (path, program) in &parsed_nav_scripts {
+            let outcome = analyze_stmts_outcome(path, &program.statements, &may_return);
+            let next_val = outcome.can_fallthrough || outcome.can_return;
+            if may_return.get(path).copied() != Some(next_val) {
+                may_return.insert(path.clone(), next_val);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    may_return
+}
+
+fn analyze_stmts_outcome(
+    script_path: &str,
+    stmts: &[Stmt],
+    may_return: &BTreeMap<String, bool>,
+) -> BlockOutcome {
+    let mut can_return = false;
+    for stmt in stmts {
+        let out = analyze_stmt_outcome(script_path, stmt, may_return);
+        can_return |= out.can_return;
+        if !out.can_fallthrough {
+            return BlockOutcome {
+                can_fallthrough: false,
+                can_return,
+            };
+        }
+    }
+    BlockOutcome {
+        can_fallthrough: true,
+        can_return,
+    }
+}
+
+fn analyze_stmt_outcome(
+    script_path: &str,
+    stmt: &Stmt,
+    may_return: &BTreeMap<String, bool>,
+) -> BlockOutcome {
+    match stmt {
+        Stmt::Return { .. } => BlockOutcome::RETURN,
+        Stmt::Expr(expr) => analyze_expr_outcome(script_path, expr, may_return),
+        Stmt::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            let then_out = analyze_stmts_outcome(script_path, &then_block.statements, may_return);
+            match else_block {
+                Some(eb) => {
+                    let else_out = analyze_stmts_outcome(script_path, &eb.statements, may_return);
+                    then_out.union(else_out)
+                }
+                None => BlockOutcome {
+                    can_fallthrough: true,
+                    can_return: then_out.can_return,
+                },
+            }
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            let body_out = analyze_stmts_outcome(script_path, &body.statements, may_return);
+            if matches!(condition.kind, ExprKind::Bool(true)) {
+                BlockOutcome {
+                    can_fallthrough: false,
+                    can_return: body_out.can_return,
+                }
+            } else {
+                BlockOutcome {
+                    can_fallthrough: true,
+                    can_return: body_out.can_return,
+                }
+            }
+        }
+        _ => BlockOutcome::NORMAL,
+    }
+}
+
+fn analyze_expr_outcome(
+    script_path: &str,
+    expr: &Expr,
+    may_return: &BTreeMap<String, bool>,
+) -> BlockOutcome {
+    if let Some(choice) = extract_choice_stmt(&Stmt::Expr(expr.clone())) {
+        if choice.options.is_empty() {
+            return BlockOutcome::NORMAL;
+        }
+        let mut combined = BlockOutcome::DIVERGE;
+        for opt in &choice.options {
+            let opt_out = analyze_stmts_outcome(script_path, opt.body, may_return);
+            combined = combined.union(opt_out);
+        }
+        return combined;
+    }
+
+    match &expr.kind {
+        ExprKind::Call {
+            callee, arguments, ..
+        } => {
+            let name = expr_callee_name(callee);
+            if name == "story.goto" {
+                return BlockOutcome::DIVERGE;
+            }
+            if name == "story.call"
+                && let Some(first) = arguments.first()
+                && let ExprKind::String { value, .. } = &first.value.kind
+            {
+                let target = resolve_relative_script(script_path, value);
+                if may_return.get(&target) == Some(&false) {
+                    return BlockOutcome::DIVERGE;
+                }
+            }
+            BlockOutcome::NORMAL
+        }
+        ExprKind::Block(blk) => analyze_stmts_outcome(script_path, &blk.statements, may_return),
+        _ => BlockOutcome::NORMAL,
+    }
+}
+
+/// Scans all story scripts for unreachable statements that follow a diverging `story.goto(...)`
+/// or a non-returning `story.call(...)` (whose callee always terminates via `story.goto`).
+pub fn find_unreachable_after_navigation(
+    documents: &BTreeMap<String, String>,
+    may_return: &BTreeMap<String, bool>,
+) -> Vec<UnreachableCodeWarning> {
+    let mut warnings = Vec::new();
+    for (path, src) in documents {
+        if !path.ends_with(".hks") || hiraku_ui::is_ui_source_path(path) || is_library_module(src) {
+            continue;
+        }
+        if !src.contains("story.goto") && !src.contains("story.call") {
+            continue;
+        }
+        let Ok(program) = hiraku_script::parse_program(src) else {
+            continue;
+        };
+        let lines = CfgLineIndex::new(src);
+        collect_unreachable_in_stmts(path, &lines, &program.statements, may_return, &mut warnings);
+    }
+    warnings
+}
+
+fn collect_unreachable_in_stmts(
+    script_path: &str,
+    lines: &CfgLineIndex,
+    stmts: &[Stmt],
+    may_return: &BTreeMap<String, bool>,
+    warnings: &mut Vec<UnreachableCodeWarning>,
+) {
+    for (i, stmt) in stmts.iter().enumerate() {
+        // Recurse into nested control-flow bodies first.
+        match stmt {
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_unreachable_in_stmts(
+                    script_path,
+                    lines,
+                    &then_block.statements,
+                    may_return,
+                    warnings,
+                );
+                if let Some(eb) = else_block {
+                    collect_unreachable_in_stmts(
+                        script_path,
+                        lines,
+                        &eb.statements,
+                        may_return,
+                        warnings,
+                    );
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_unreachable_in_stmts(
+                    script_path,
+                    lines,
+                    &body.statements,
+                    may_return,
+                    warnings,
+                );
+            }
+            _ => {
+                if let Some(choice) = extract_choice_stmt(stmt) {
+                    for opt in &choice.options {
+                        collect_unreachable_in_stmts(
+                            script_path,
+                            lines,
+                            opt.body,
+                            may_return,
+                            warnings,
+                        );
+                    }
+                }
+            }
+        }
+
+        let outcome = analyze_stmt_outcome(script_path, stmt, may_return);
+        if !outcome.can_fallthrough && i + 1 < stmts.len() {
+            let (next_start, _) = stmt_byte_span(&stmts[i + 1]);
+            let line = lines.line_at(next_start);
+            let reason = describe_diverging_stmt(script_path, stmt);
+            warnings.push(UnreachableCodeWarning {
+                path: script_path.to_string(),
+                line,
+                message: format!("Unreachable statement after {reason}"),
+            });
+            break;
+        }
+    }
+}
+
+fn describe_diverging_stmt(script_path: &str, stmt: &Stmt) -> String {
+    match stmt {
+        Stmt::Return { .. } => "`return`".to_string(),
+        Stmt::While { .. } => "infinite `while true` loop".to_string(),
+        Stmt::If { .. } => "`if / else` where all branches diverge".to_string(),
+        Stmt::Expr(expr) => {
+            if extract_choice_stmt(stmt).is_some() {
+                return "`choice` where all options diverge".to_string();
+            }
+            if let ExprKind::Call {
+                callee, arguments, ..
+            } = &expr.kind
+            {
+                let name = expr_callee_name(callee);
+                if name == "story.goto" {
+                    return "unconditional `story.goto`".to_string();
+                }
+                if name == "story.call"
+                    && let Some(first) = arguments.first()
+                    && let ExprKind::String { value, .. } = &first.value.kind
+                {
+                    let resolved = resolve_relative_script(script_path, value);
+                    return format!(
+                        "non-returning `story.call(\"{resolved}\")` (callee always terminates via `story.goto`)"
+                    );
+                }
+            }
+            "diverging statement".to_string()
+        }
+        _ => "diverging statement".to_string(),
+    }
+}
+
+/// Orders a folder's scripts approximately by CFG execution order using:
+/// 1. Root prioritization (externally entered targets -> `entry.hks` -> 0 in-folder indegree -> alphabetical)
+/// 2. DFS cycle breaking (removes back-edges so cyclic/retry scripts never deadlock)
+/// 3. Discovery-rank Kahn's topological sort (keeps diamond merges after all branches and preserves
+///    exact sequential `story.call` / `story.goto` source order).
+fn order_folder_scripts_by_cfg(
+    mut scripts: Vec<String>,
+    raw_links_by_script: &BTreeMap<String, Vec<ExtractedLink>>,
+    externally_entered: &BTreeSet<String>,
+    startup_script: &str,
+) -> Vec<String> {
+    scripts.sort();
+    let n = scripts.len();
+    if n <= 1 {
+        return scripts;
+    }
+
+    let path_to_idx: BTreeMap<&str, usize> = scripts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.as_str(), i))
+        .collect();
+
+    // Build folder-internal adjacency list preserving AST transition order.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<usize> = vec![0; n];
+    for (u, path) in scripts.iter().enumerate() {
+        if let Some(links) = raw_links_by_script.get(path) {
+            for link in links {
+                if let Some(&v) = path_to_idx.get(link.target_script.as_str())
+                    && v != u
+                    && !adj[u].contains(&v)
+                {
+                    adj[u].push(v);
+                    indeg[v] += 1;
+                }
+            }
+        }
+    }
+
+    // Prioritize natural folder roots: startup -> externally entered -> `entry.*` -> zero in-folder indegree.
+    let mut root_candidates: Vec<usize> = (0..n).collect();
+    root_candidates.sort_by_key(|&i| {
+        let p = scripts[i].as_str();
+        let is_startup = p == startup_script;
+        let is_ext = externally_entered.contains(p);
+        let is_entry = Path::new(p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("entry"));
+        let zero_indeg = indeg[i] == 0;
+        let tier = if is_startup {
+            0u8
+        } else if is_ext && is_entry {
+            1
+        } else if is_ext {
+            2
+        } else if is_entry {
+            3
+        } else if zero_indeg {
+            4
+        } else {
+            5
+        };
+        (tier, i)
+    });
+
+    // DFS from prioritized roots to break cycles (ignoring back-edges) and assign discovery ranks.
+    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = on stack, 2 = finished
+    let mut dag_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut dag_indeg = vec![0usize; n];
+    let mut discovery_rank = vec![usize::MAX; n];
+    let mut next_rank = 0usize;
+
+    fn dfs_dag(
+        u: usize,
+        adj: &[Vec<usize>],
+        state: &mut [u8],
+        dag_adj: &mut [Vec<usize>],
+        dag_indeg: &mut [usize],
+        discovery_rank: &mut [usize],
+        next_rank: &mut usize,
+    ) {
+        state[u] = 1;
+        if discovery_rank[u] == usize::MAX {
+            discovery_rank[u] = *next_rank;
+            *next_rank += 1;
+        }
+        for &v in &adj[u] {
+            match state[v] {
+                0 => {
+                    dag_adj[u].push(v);
+                    dag_indeg[v] += 1;
+                    dfs_dag(v, adj, state, dag_adj, dag_indeg, discovery_rank, next_rank);
+                }
+                2 => {
+                    // Forward or cross edge in the DAG (safe, no cycle).
+                    dag_adj[u].push(v);
+                    dag_indeg[v] += 1;
+                }
+                _ => {
+                    // Back-edge closing a cycle: omit from DAG so topological sort succeeds.
+                }
+            }
+        }
+        state[u] = 2;
+    }
+
+    for &r in &root_candidates {
+        if state[r] == 0 {
+            dfs_dag(
+                r,
+                &adj,
+                &mut state,
+                &mut dag_adj,
+                &mut dag_indeg,
+                &mut discovery_rank,
+                &mut next_rank,
+            );
+        }
+    }
+
+    // Kahn's topological sort breaking ties by `(discovery_rank, alphabetical_idx)` so
+    // sequential calls & branches stay in narrative order while merge nodes wait for all branches.
+    let mut ready: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for i in 0..n {
+        if dag_indeg[i] == 0 {
+            ready.insert((discovery_rank[i], i));
+        }
+    }
+
+    let mut ordered_indices = Vec::with_capacity(n);
+    while let Some((_, u)) = ready.pop_first() {
+        ordered_indices.push(u);
+        for &v in &dag_adj[u] {
+            dag_indeg[v] = dag_indeg[v].saturating_sub(1);
+            if dag_indeg[v] == 0 {
+                ready.insert((discovery_rank[v], v));
+            }
+        }
+    }
+
+    // Safety fallback if any node somehow remained unemitted.
+    if ordered_indices.len() < n {
+        let emitted: BTreeSet<usize> = ordered_indices.iter().copied().collect();
+        for i in 0..n {
+            if !emitted.contains(&i) {
+                ordered_indices.push(i);
+            }
+        }
+    }
+
+    ordered_indices
+        .into_iter()
+        .map(|i| scripts[i].clone())
+        .collect()
+}
+
+fn extract_script_links(
+    script_path: &str,
+    source: &str,
+    may_return: &BTreeMap<String, bool>,
+) -> Vec<ExtractedLink> {
     if !source.contains("story.goto") && !source.contains("story.call") {
         return Vec::new();
     }
@@ -869,21 +2351,45 @@ fn extract_script_links(script_path: &str, source: &str) -> Vec<ExtractedLink> {
     };
     let mut out = Vec::new();
     let mut conditions = Vec::new();
-    for stmt in &program.statements {
-        walk_stmt_links(script_path, source, stmt, &mut conditions, &mut out);
-    }
+    walk_stmts_links(
+        script_path,
+        source,
+        &program.statements,
+        may_return,
+        &mut conditions,
+        &mut out,
+    );
     out
+}
+
+fn walk_stmts_links(
+    script_path: &str,
+    source: &str,
+    stmts: &[Stmt],
+    may_return: &BTreeMap<String, bool>,
+    conditions: &mut Vec<String>,
+    out: &mut Vec<ExtractedLink>,
+) {
+    for stmt in stmts {
+        walk_stmt_links(script_path, source, stmt, may_return, conditions, out);
+        // Stop walking unreachable statements after an unconditional `story.goto` or a
+        // non-returning `story.call` so dead `story.goto` lines never create false graph wires.
+        if !analyze_stmt_outcome(script_path, stmt, may_return).can_fallthrough {
+            break;
+        }
+    }
 }
 
 fn walk_stmt_links(
     script_path: &str,
     source: &str,
     stmt: &Stmt,
+    may_return: &BTreeMap<String, bool>,
     conditions: &mut Vec<String>,
     out: &mut Vec<ExtractedLink>,
 ) {
     match stmt {
-        Stmt::Expr(expr) => walk_expr_links(script_path, source, expr, conditions, out),
+        Stmt::Expr(expr) => walk_expr_links(script_path, source, expr, may_return, conditions, out),
         Stmt::If {
             condition,
             then_block,
@@ -895,19 +2401,36 @@ fn walk_stmt_links(
                 .unwrap_or("condition")
                 .trim();
             conditions.push(format!("if {cond_text}"));
-            for s in &then_block.statements {
-                walk_stmt_links(script_path, source, s, conditions, out);
-            }
+            walk_stmts_links(
+                script_path,
+                source,
+                &then_block.statements,
+                may_return,
+                conditions,
+                out,
+            );
             conditions.pop();
             if let Some(eb) = else_block {
                 // Flatten `else { if ... }` chains so labels read `if cond` instead of `else & if cond`.
                 if eb.statements.len() == 1 && matches!(eb.statements[0], Stmt::If { .. }) {
-                    walk_stmt_links(script_path, source, &eb.statements[0], conditions, out);
+                    walk_stmt_links(
+                        script_path,
+                        source,
+                        &eb.statements[0],
+                        may_return,
+                        conditions,
+                        out,
+                    );
                 } else {
                     conditions.push("else".to_string());
-                    for s in &eb.statements {
-                        walk_stmt_links(script_path, source, s, conditions, out);
-                    }
+                    walk_stmts_links(
+                        script_path,
+                        source,
+                        &eb.statements,
+                        may_return,
+                        conditions,
+                        out,
+                    );
                     conditions.pop();
                 }
             }
@@ -923,29 +2446,39 @@ fn walk_stmt_links(
                     .trim();
                 conditions.push(format!("while {cond_text}"));
             }
-            for s in &body.statements {
-                walk_stmt_links(script_path, source, s, conditions, out);
-            }
+            walk_stmts_links(
+                script_path,
+                source,
+                &body.statements,
+                may_return,
+                conditions,
+                out,
+            );
             if conditional_loop {
                 conditions.pop();
             }
         }
         Stmt::Function { body, .. } => {
-            for s in &body.statements {
-                walk_stmt_links(script_path, source, s, conditions, out);
-            }
+            walk_stmts_links(
+                script_path,
+                source,
+                &body.statements,
+                may_return,
+                conditions,
+                out,
+            );
         }
         Stmt::Let { value, .. } | Stmt::Assign { value, .. } => {
-            walk_expr_links(script_path, source, value, conditions, out);
+            walk_expr_links(script_path, source, value, may_return, conditions, out);
         }
         Stmt::Global {
             value: Some(value), ..
         } => {
-            walk_expr_links(script_path, source, value, conditions, out);
+            walk_expr_links(script_path, source, value, may_return, conditions, out);
         }
         Stmt::Return {
             value: Some(value), ..
-        } => walk_expr_links(script_path, source, value, conditions, out),
+        } => walk_expr_links(script_path, source, value, may_return, conditions, out),
         _ => {}
     }
 }
@@ -954,6 +2487,7 @@ fn walk_expr_links(
     script_path: &str,
     source: &str,
     expr: &Expr,
+    may_return: &BTreeMap<String, bool>,
     conditions: &mut Vec<String>,
     out: &mut Vec<ExtractedLink>,
 ) {
@@ -993,9 +2527,14 @@ fn walk_expr_links(
                 conditions.push(format!("if choice {label}"));
                 let mut opt_links = Vec::new();
                 if let Some(block) = trailing_block {
-                    for s in &block.statements {
-                        walk_stmt_links(script_path, source, s, conditions, &mut opt_links);
-                    }
+                    walk_stmts_links(
+                        script_path,
+                        source,
+                        &block.statements,
+                        may_return,
+                        conditions,
+                        &mut opt_links,
+                    );
                 }
                 conditions.pop();
 
@@ -1069,46 +2608,66 @@ fn walk_expr_links(
                 if !cond_text.is_empty() {
                     conditions.push(format!("if {cond_text}"));
                 }
-                walk_expr_links(script_path, source, object, conditions, out);
+                walk_expr_links(script_path, source, object, may_return, conditions, out);
                 if !cond_text.is_empty() {
                     conditions.pop();
                 }
                 return;
             }
 
-            walk_expr_links(script_path, source, callee, conditions, out);
+            walk_expr_links(script_path, source, callee, may_return, conditions, out);
             for arg in arguments {
-                walk_expr_links(script_path, source, &arg.value, conditions, out);
+                walk_expr_links(script_path, source, &arg.value, may_return, conditions, out);
             }
             if let Some(block) = trailing_block {
-                for s in &block.statements {
-                    walk_stmt_links(script_path, source, s, conditions, out);
-                }
+                walk_stmts_links(
+                    script_path,
+                    source,
+                    &block.statements,
+                    may_return,
+                    conditions,
+                    out,
+                );
             }
         }
         ExprKind::Block(block) => {
-            for s in &block.statements {
-                walk_stmt_links(script_path, source, s, conditions, out);
-            }
+            walk_stmts_links(
+                script_path,
+                source,
+                &block.statements,
+                may_return,
+                conditions,
+                out,
+            );
         }
         ExprKind::When { value, arms } => {
-            walk_expr_links(script_path, source, value, conditions, out);
+            walk_expr_links(script_path, source, value, may_return, conditions, out);
             for arm in arms {
                 conditions.push(format!("when {}", arm.variant));
-                for s in &arm.body.statements {
-                    walk_stmt_links(script_path, source, s, conditions, out);
-                }
+                walk_stmts_links(
+                    script_path,
+                    source,
+                    &arm.body.statements,
+                    may_return,
+                    conditions,
+                    out,
+                );
                 conditions.pop();
             }
         }
         ExprKind::Binary { left, right, .. } => {
-            walk_expr_links(script_path, source, left, conditions, out);
-            walk_expr_links(script_path, source, right, conditions, out);
+            walk_expr_links(script_path, source, left, may_return, conditions, out);
+            walk_expr_links(script_path, source, right, may_return, conditions, out);
         }
         ExprKind::Lambda { body, .. } => {
-            for s in &body.statements {
-                walk_stmt_links(script_path, source, s, conditions, out);
-            }
+            walk_stmts_links(
+                script_path,
+                source,
+                &body.statements,
+                may_return,
+                conditions,
+                out,
+            );
         }
         ExprKind::Member { object, .. }
         | ExprKind::SafeMember { object, .. }
@@ -1116,20 +2675,20 @@ fn walk_expr_links(
         | ExprKind::Cast { value: object, .. }
         | ExprKind::UnaryMinus(object)
         | ExprKind::Not(object) => {
-            walk_expr_links(script_path, source, object, conditions, out);
+            walk_expr_links(script_path, source, object, may_return, conditions, out);
         }
         ExprKind::Elvis { value, fallback } => {
-            walk_expr_links(script_path, source, value, conditions, out);
-            walk_expr_links(script_path, source, fallback, conditions, out);
+            walk_expr_links(script_path, source, value, may_return, conditions, out);
+            walk_expr_links(script_path, source, fallback, may_return, conditions, out);
         }
         ExprKind::Tuple(items) | ExprKind::List(items) => {
             for item in items {
-                walk_expr_links(script_path, source, item, conditions, out);
+                walk_expr_links(script_path, source, item, may_return, conditions, out);
             }
         }
         ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
             for field in fields {
-                walk_expr_links(script_path, source, &field.value, conditions, out);
+                walk_expr_links(script_path, source, &field.value, may_return, conditions, out);
             }
         }
         _ => {}
@@ -1526,5 +3085,222 @@ while true {
             .filter(|p| p.target_script == "scripts/common/bad-end.hks")
             .count();
         assert_eq!(bad_ports, 1, "duplicate cross-folder ports should collapse on Folder card");
+    }
+
+    #[test]
+    fn script_cfg_builds_semantic_blocks_folds_micro_ifs_and_maps_lines() {
+        let src = r#"let visited = false
+if !visited {
+    visited = true
+}
+"Narrator": "Before branch."
+if score >= 10 {
+    "Hero": "High score!"
+} else {
+    "Hero": "Try again."
+}
+choice("Pick") {
+    option("Go A") {
+        "Guide": "Going A"
+        story.goto("route_a/day1.hks")
+    }
+    option("Stay") {
+        "Guide": "Staying"
+    }
+}
+"Narrator": "After choice."
+"#;
+        // Default mode folds the tiny `if !visited { visited = true }` into Block #1.
+        let empty_ret = BTreeMap::new();
+        let cfg_compact = build_script_cfg_graph("scripts/entry.hks", src, false, &empty_ret);
+        let branch_count_compact = cfg_compact
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.kind,
+                    GraphNodeKind::Block {
+                        block_kind: BasicBlockKind::Branch,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            branch_count_compact, 1,
+            "micro-if should fold into sequence block; nodes={:?}",
+            cfg_compact.nodes
+        );
+
+        // Expand-all mode exposes BOTH `if` statements as Branch nodes.
+        let cfg_expanded = build_script_cfg_graph("scripts/entry.hks", src, true, &empty_ret);
+        let branch_count_expanded = cfg_expanded
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.kind,
+                    GraphNodeKind::Block {
+                        block_kind: BasicBlockKind::Branch,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(branch_count_expanded, 2);
+
+        // Choice node exists, `Go A` terminates with external goto portal (no fallthrough to After choice),
+        // while `Stay` falls through and converges into `"After choice."`!
+        let choice_node = cfg_compact
+            .nodes
+            .iter()
+            .find(|n| {
+                matches!(
+                    n.kind,
+                    GraphNodeKind::Block {
+                        block_kind: BasicBlockKind::Choice,
+                        ..
+                    }
+                )
+            })
+            .expect("choice block");
+        assert_eq!(choice_node.outgoing_ports.len(), 2);
+
+        let after_block = cfg_compact
+            .block_for_line(20)
+            .expect("line 20 maps to final block");
+        let incoming_to_after = cfg_compact
+            .edges
+            .iter()
+            .filter(|e| e.target_node_id == after_block)
+            .count();
+        assert_eq!(
+            incoming_to_after, 1,
+            "only Stay option falls through to After choice; Go A terminated with goto"
+        );
+    }
+
+    #[test]
+    fn folds_sequential_call_playlist_and_stops_at_non_returning_callee() {
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "scripts/ch01/entry.hks".into(),
+            "story.call(\"adv01.hks\")\nstory.call(\"adv02.hks\")\nstory.call(\"diverge.hks\")\nstory.call(\"dead.hks\")\nstory.goto(\"../system.hks\")\n".into(),
+        );
+        docs.insert("scripts/ch01/adv01.hks".into(), "\"A\": \"Scene 1\"\n".into());
+        docs.insert(
+            "scripts/ch01/adv02.hks".into(),
+            // Partial goto (only inside `if` without `else`): still may return!
+            "if bad {\n    story.goto(\"bad_end.hks\")\n}\n\"A\": \"Scene 2\"\n".into(),
+        );
+        docs.insert(
+            "scripts/ch01/diverge.hks".into(),
+            // Unconditional goto: NEVER returns to caller!
+            "\"A\": \"Point of no return\"\nstory.goto(\"next_chapter.hks\")\n".into(),
+        );
+        docs.insert("scripts/ch01/dead.hks".into(), "\"A\": \"Unreachable\"\n".into());
+        docs.insert("scripts/ch01/bad_end.hks".into(), "\"A\": \"Bad end\"\n".into());
+        docs.insert("scripts/ch01/next_chapter.hks".into(), "\"A\": \"Ch2\"\n".into());
+        docs.insert("scripts/system.hks".into(), "\"Sys\": \"Title\"\n".into());
+
+        let may_return = compute_script_may_return(&docs);
+        assert_eq!(may_return.get("scripts/ch01/adv01.hks"), Some(&true));
+        assert_eq!(may_return.get("scripts/ch01/adv02.hks"), Some(&true));
+        assert_eq!(may_return.get("scripts/ch01/diverge.hks"), Some(&false));
+
+        let folder = build_folder_subgraph(&docs, "ch01", "startup.hks", &may_return);
+        let seq_edges: Vec<(&str, &str)> = folder
+            .edges
+            .iter()
+            .filter(|e| e.is_sequence_chain)
+            .map(|e| (e.source_node_id.as_str(), e.target_node_id.as_str()))
+            .collect();
+
+        // Linear chain: entry ⇢ adv01 ⇢ adv02 ⇢ diverge (stops at diverge; NO edge to dead or system!)
+        assert_eq!(
+            seq_edges,
+            vec![
+                ("script:scripts/ch01/entry.hks", "script:scripts/ch01/adv01.hks"),
+                ("script:scripts/ch01/adv01.hks", "script:scripts/ch01/adv02.hks"),
+                ("script:scripts/ch01/adv02.hks", "script:scripts/ch01/diverge.hks"),
+            ]
+        );
+        // Unreachable `story.call("dead.hks")` and `story.goto("../system.hks")` after `diverge.hks` are pruned!
+        assert!(
+            !folder
+                .edges
+                .iter()
+                .any(|e| e.target_script == "scripts/ch01/dead.hks"),
+            "unreachable call after diverging callee must not create an edge"
+        );
+        assert!(
+            !folder
+                .node("script:scripts/ch01/entry.hks")
+                .unwrap()
+                .outgoing_ports
+                .iter()
+                .any(|p| p.target_script == "scripts/system.hks"),
+            "unreachable goto after diverging callee must not create a live port"
+        );
+
+        // Unreachable warning is emitted on the line right after `story.call("diverge.hks")`.
+        let warnings = find_unreachable_after_navigation(&docs, &may_return);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert_eq!(warnings[0].path, "scripts/ch01/entry.hks");
+        assert_eq!(warnings[0].line, 4);
+        assert!(warnings[0].message.contains("diverge"));
+
+        // Level-3 CFG splits at `story.call("diverge.hks")` and leaves the dead goto disconnected.
+        let cfg = build_script_cfg_graph(
+            "scripts/ch01/entry.hks",
+            &docs["scripts/ch01/entry.hks"],
+            false,
+            &may_return,
+        );
+        assert_eq!(cfg.nodes.len(), 2, "should split into reachable + unreachable blocks");
+        assert!(cfg.edges.is_empty(), "diverging block must have no fallthrough edge to dead block");
+    }
+
+    #[test]
+    fn folder_preview_orders_scripts_by_cfg_with_diamonds_and_cycles() {
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "startup.hks".into(),
+            "story.goto(\"scripts/ch01/z_intro.hks\")\n".into(),
+        );
+        // Externally entered `z_intro` (alphabetically last!) must come FIRST, followed by
+        // `branch_a` and `branch_b` before their diamond merge `a_merge`, while handling a
+        // cycle `branch_b -> z_intro` cleanly without looping or dropping scripts.
+        docs.insert(
+            "scripts/ch01/z_intro.hks".into(),
+            "choice {\n    option(\"A\") { story.goto(\"branch_a.hks\") }\n    option(\"B\") { story.goto(\"branch_b.hks\") }\n}\n".into(),
+        );
+        docs.insert(
+            "scripts/ch01/branch_a.hks".into(),
+            "story.goto(\"a_merge.hks\")\n".into(),
+        );
+        docs.insert(
+            "scripts/ch01/branch_b.hks".into(),
+            "if retry {\n    story.goto(\"z_intro.hks\")\n}\nstory.goto(\"a_merge.hks\")\n".into(),
+        );
+        docs.insert(
+            "scripts/ch01/a_merge.hks".into(),
+            "\"End\": \"Done\"\n".into(),
+        );
+
+        let graph = build_story_graph(&docs, "startup.hks", &BTreeMap::new());
+        let folder = graph.node("folder:ch01").expect("ch01 folder");
+        let GraphNodeKind::Folder { scripts, .. } = &folder.kind else {
+            panic!("expected folder node");
+        };
+        assert_eq!(
+            scripts,
+            &vec![
+                "scripts/ch01/z_intro.hks".to_string(),
+                "scripts/ch01/branch_a.hks".to_string(),
+                "scripts/ch01/branch_b.hks".to_string(),
+                "scripts/ch01/a_merge.hks".to_string(),
+            ]
+        );
     }
 }

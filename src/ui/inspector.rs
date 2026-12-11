@@ -58,7 +58,7 @@ pub struct InspectorBody;
 #[derive(Component, Default, Clone, Copy)]
 struct InspectorSourcePreview;
 
-#[derive(Component, Clone, Copy, Default)]
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
 enum FieldBinding {
     #[default]
     TextA,
@@ -66,6 +66,9 @@ enum FieldBinding {
     TextC,
     TextD,
     BoolFlag,
+    BoolFlagB,
+    BoolFlagC,
+    ModeSelect,
 }
 
 #[derive(Component, Clone, Default)]
@@ -237,18 +240,24 @@ fn on_field_text_changed(
         (CommandFields::Character { pose, .. }, FieldBinding::TextB) => pose,
         (CommandFields::Character { slot, .. }, FieldBinding::TextC) => slot,
         (CommandFields::Character { duration, .. }, FieldBinding::TextD) => duration,
-        (CommandFields::Audio { kind, .. }, FieldBinding::TextA) => kind,
-        (CommandFields::Audio { track, .. }, FieldBinding::TextB) => track,
-        (CommandFields::Audio { duration, .. }, FieldBinding::TextC) => duration,
+        (CommandFields::Audio { track, .. }, FieldBinding::TextA) => track,
+        (CommandFields::Audio { channel, .. }, FieldBinding::TextB) => channel,
+        (CommandFields::Audio { volume, .. }, FieldBinding::TextC) => volume,
+        (CommandFields::Audio { duration, .. }, FieldBinding::TextD) => duration,
+        (CommandFields::AudioStop { channel, .. }, FieldBinding::TextA) => channel,
+        (CommandFields::AudioStop { duration, .. }, FieldBinding::TextB) => duration,
         (CommandFields::Choice { prompt }, FieldBinding::TextA) => prompt,
         (CommandFields::ChoiceOption { label, .. }, FieldBinding::TextA) => label,
         (CommandFields::ChoiceOption { enable, .. }, FieldBinding::TextB) => enable,
         (CommandFields::ChoiceOption { params, .. }, FieldBinding::TextC) => params,
-        (CommandFields::Wait { duration }, FieldBinding::TextA) => duration,
+        (CommandFields::If { condition, .. }, FieldBinding::TextA) => condition,
+        (CommandFields::Wait { duration, .. }, FieldBinding::TextA) => duration,
         (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => target,
         (CommandFields::Navigate { reset, .. }, FieldBinding::TextB) => reset,
         (CommandFields::Variable { name, .. }, FieldBinding::TextA) => name,
         (CommandFields::Variable { expr, .. }, FieldBinding::TextB) => expr,
+        (CommandFields::Assign { target, .. }, FieldBinding::TextA) => target,
+        (CommandFields::Assign { expr, .. }, FieldBinding::TextB) => expr,
         (CommandFields::Raw { code }, FieldBinding::TextA) => code,
         _ => return,
     };
@@ -277,7 +286,13 @@ fn on_field_bool_changed(
     mut project: ResMut<EditorProject>,
     mut commands: Commands,
 ) {
-    if !matches!(q_checks.get(change.source), Ok(FieldBinding::BoolFlag)) {
+    let Ok(&binding) = q_checks.get(change.source) else {
+        return;
+    };
+    if !matches!(
+        binding,
+        FieldBinding::BoolFlag | FieldBinding::BoolFlagB | FieldBinding::BoolFlagC
+    ) {
         return;
     }
     if change.value {
@@ -288,9 +303,16 @@ fn on_field_bool_changed(
     let Some(draft) = state.draft.as_mut() else {
         return;
     };
-    let flag = match draft {
-        CommandFields::Navigate { is_call, .. } => is_call,
-        CommandFields::Variable { mutable, .. } => mutable,
+    let flag = match (draft, binding) {
+        (CommandFields::Background { awaited, .. }, FieldBinding::BoolFlag) => awaited,
+        (CommandFields::Character { awaited, .. }, FieldBinding::BoolFlag) => awaited,
+        (CommandFields::Audio { awaited, .. }, FieldBinding::BoolFlag) => awaited,
+        (CommandFields::AudioStop { awaited, .. }, FieldBinding::BoolFlag) => awaited,
+        (CommandFields::Wait { unscaled, .. }, FieldBinding::BoolFlag) => unscaled,
+        (CommandFields::Wait { interruptible, .. }, FieldBinding::BoolFlagB) => interruptible,
+        (CommandFields::Wait { awaited, .. }, FieldBinding::BoolFlagC) => awaited,
+        (CommandFields::Navigate { is_call, .. }, FieldBinding::BoolFlag) => is_call,
+        (CommandFields::Variable { mutable, .. }, FieldBinding::BoolFlag) => mutable,
         _ => return,
     };
     if *flag == change.value {
@@ -319,6 +341,10 @@ fn on_add_option_dialogue_clicked(_: On<Activate>, mut project: ResMut<EditorPro
 
 fn on_add_option_goto_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
     project.insert_command_inside_selected_block(NewCommandPreset::Navigate);
+}
+
+fn on_add_else_branch_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.add_else_to_selected_if();
 }
 
 fn on_project_script_press(
@@ -356,7 +382,22 @@ fn on_quick_pick_chip_press(
     match (draft, chip.binding) {
         (CommandFields::Background { asset, .. }, FieldBinding::TextA) => *asset = text,
         (CommandFields::Character { name, .. }, FieldBinding::TextA) => *name = text,
-        (CommandFields::Audio { track, .. }, FieldBinding::TextB) => *track = text,
+        (CommandFields::Character { visibility, .. }, FieldBinding::ModeSelect) => {
+            *visibility = text;
+        }
+        (CommandFields::Audio { kind, duration, .. }, FieldBinding::ModeSelect) => {
+            if text == "voice" {
+                duration.clear();
+            }
+            *kind = text;
+        }
+        (CommandFields::Audio { track, .. }, FieldBinding::TextA) => *track = text,
+        (CommandFields::AudioStop { is_bgm, channel, .. }, FieldBinding::ModeSelect) => {
+            *is_bgm = text == "bgm";
+            if !*is_bgm && channel.trim().is_empty() {
+                *channel = "se1".to_string();
+            }
+        }
         (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => *target = text,
         _ => return,
     }
@@ -560,13 +601,20 @@ fn rebuild_inspector_on_change(
                     asset,
                     transition,
                     duration,
+                    awaited,
                 } => {
                     spawn_text_field(&mut commands, body_entity, "Asset ID", FieldBinding::TextA, asset);
+                    let tex_ids: Vec<String> = project
+                        .assets
+                        .textures
+                        .iter()
+                        .map(|p| normalize_texture_id(p))
+                        .collect();
                     spawn_quick_pick_chips(
                         &mut commands,
                         body_entity,
                         FieldBinding::TextA,
-                        &project.assets.textures,
+                        &tex_ids,
                         asset,
                     );
                     spawn_text_field(
@@ -583,20 +631,42 @@ fn rebuild_inspector_on_change(
                         FieldBinding::TextC,
                         duration,
                     );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlag,
+                        *awaited,
+                    );
                 }
                 CommandFields::Character {
                     name,
                     pose,
                     slot,
+                    visibility,
                     duration,
+                    awaited,
                 } => {
                     spawn_text_field(&mut commands, body_entity, "Character", FieldBinding::TextA, name);
+                    let char_ids: Vec<String> = project
+                        .assets
+                        .characters
+                        .iter()
+                        .map(|p| normalize_character_id(p))
+                        .collect();
                     spawn_quick_pick_chips(
                         &mut commands,
                         body_entity,
                         FieldBinding::TextA,
-                        &project.assets.characters,
+                        &char_ids,
                         name,
+                    );
+                    spawn_mode_chips(
+                        &mut commands,
+                        body_entity,
+                        "Visibility",
+                        &[("", "Keep"), ("show", "Show"), ("hide", "Hide")],
+                        visibility,
                     );
                     spawn_text_field(&mut commands, body_entity, "Pose", FieldBinding::TextB, pose);
                     spawn_text_field(&mut commands, body_entity, "Position", FieldBinding::TextC, slot);
@@ -607,27 +677,109 @@ fn rebuild_inspector_on_change(
                         FieldBinding::TextD,
                         duration,
                     );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlag,
+                        *awaited,
+                    );
                 }
                 CommandFields::Audio {
                     kind,
                     track,
+                    channel,
+                    volume,
                     duration,
+                    awaited,
                 } => {
-                    spawn_text_field(&mut commands, body_entity, "Channel", FieldBinding::TextA, kind);
-                    spawn_text_field(&mut commands, body_entity, "Track ID", FieldBinding::TextB, track);
+                    spawn_mode_chips(
+                        &mut commands,
+                        body_entity,
+                        "Kind",
+                        &[("bgm", "BGM"), ("sfx", "SFX"), ("voice", "Voice")],
+                        kind,
+                    );
+                    spawn_text_field(&mut commands, body_entity, "Track ID", FieldBinding::TextA, track);
+                    let audio_ids: Vec<String> = project
+                        .assets
+                        .audio
+                        .iter()
+                        .map(|p| normalize_audio_id(p))
+                        .collect();
                     spawn_quick_pick_chips(
                         &mut commands,
                         body_entity,
-                        FieldBinding::TextB,
-                        &project.assets.audio,
+                        FieldBinding::TextA,
+                        &audio_ids,
                         track,
                     );
                     spawn_text_field(
                         &mut commands,
                         body_entity,
-                        "Fade Time",
+                        "Channel",
+                        FieldBinding::TextB,
+                        channel,
+                    );
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Volume",
                         FieldBinding::TextC,
+                        volume,
+                    );
+                    if kind != "voice" {
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Fade Time",
+                            FieldBinding::TextD,
+                            duration,
+                        );
+                    }
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlag,
+                        *awaited,
+                    );
+                }
+                CommandFields::AudioStop {
+                    is_bgm,
+                    channel,
+                    duration,
+                    awaited,
+                } => {
+                    spawn_mode_chips(
+                        &mut commands,
+                        body_entity,
+                        "Target",
+                        &[("bgm", "BGM (.bgm)"), ("named", "Named (.named)")],
+                        if *is_bgm { "bgm" } else { "named" },
+                    );
+                    if !*is_bgm {
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Channel",
+                            FieldBinding::TextA,
+                            channel,
+                        );
+                    }
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Fade Time",
+                        FieldBinding::TextB,
                         duration,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlag,
+                        *awaited,
                     );
                 }
                 CommandFields::Choice { prompt } => {
@@ -722,13 +874,123 @@ fn rebuild_inspector_on_change(
                         .id();
                     commands.entity(body_entity).add_child(action_row);
                 }
-                CommandFields::Wait { duration } => {
+                CommandFields::If {
+                    condition,
+                    has_else,
+                    ..
+                } => {
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Condition",
+                        FieldBinding::TextA,
+                        condition,
+                    );
+                    let action_row = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::left(px(100)),
+                            }
+                            Children [
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Dialogue Inside Branch")
+                                on(on_add_option_dialogue_clicked)
+                                --
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Goto Inside Branch")
+                                on(on_add_option_goto_clicked)
+                            ]
+                        })
+                        .id();
+                    if !*has_else {
+                        let else_btn = commands
+                            .spawn_scene(bsn! {
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::GitFork, 13.0)} },
+                                    @variant: ButtonVariant::Primary,
+                                }
+                                Tooltip("Add Else Branch")
+                                on(on_add_else_branch_clicked)
+                            })
+                            .id();
+                        commands.entity(action_row).add_child(else_btn);
+                    }
+                    commands.entity(body_entity).add_child(action_row);
+                }
+                CommandFields::Else => {
+                    let action_row = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::left(px(100)),
+                            }
+                            Children [
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Dialogue Inside Else")
+                                on(on_add_option_dialogue_clicked)
+                                --
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Goto Inside Else")
+                                on(on_add_option_goto_clicked)
+                            ]
+                        })
+                        .id();
+                    commands.entity(body_entity).add_child(action_row);
+                }
+                CommandFields::Wait {
+                    duration,
+                    unscaled,
+                    interruptible,
+                    awaited,
+                } => {
                     spawn_text_field(
                         &mut commands,
                         body_entity,
                         "Duration",
                         FieldBinding::TextA,
                         duration,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Unscaled (.unscaled())",
+                        FieldBinding::BoolFlag,
+                        *unscaled,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Interruptible (.interruptible())",
+                        FieldBinding::BoolFlagB,
+                        *interruptible,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlagC,
+                        *awaited,
                     );
                 }
                 CommandFields::Navigate {
@@ -740,6 +1002,7 @@ fn rebuild_inspector_on_change(
                         &mut commands,
                         body_entity,
                         "Call (Gosub)",
+                        FieldBinding::BoolFlag,
                         *is_call,
                     );
                     spawn_text_field(
@@ -782,12 +1045,42 @@ fn rebuild_inspector_on_change(
                             "Multi-line block expression — switch to Code view to edit directly.",
                         );
                     } else {
-                        spawn_bool_field(&mut commands, body_entity, "Mutable (var)", *mutable);
+                        spawn_bool_field(
+                            &mut commands,
+                            body_entity,
+                            "Mutable (var)",
+                            FieldBinding::BoolFlag,
+                            *mutable,
+                        );
                         spawn_text_field(&mut commands, body_entity, "Identifier", FieldBinding::TextA, name);
                         spawn_text_field(
                             &mut commands,
                             body_entity,
                             "Expression",
+                            FieldBinding::TextB,
+                            expr,
+                        );
+                    }
+                }
+                CommandFields::Assign { target, expr } => {
+                    if expr.contains('\n') {
+                        spawn_multiline_readonly_notice(
+                            &mut commands,
+                            body_entity,
+                            "Multi-line assignment — switch to Code view to edit directly.",
+                        );
+                    } else {
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Target",
+                            FieldBinding::TextA,
+                            target,
+                        );
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Value",
                             FieldBinding::TextB,
                             expr,
                         );
@@ -1009,6 +1302,10 @@ fn spawn_script_context_summary(
                 let short_expr = truncate_single_line(expr, 28);
                 Some(format!("{name} = {short_expr}"))
             }
+            CommandFields::Assign { target, expr } if !target.is_empty() => {
+                let short_expr = truncate_single_line(expr, 28);
+                Some(format!("{target} = {short_expr}"))
+            }
             _ => None,
         })
         .take(5)
@@ -1155,7 +1452,113 @@ fn truncate_multiline(s: &str, max_lines: usize, max_chars: usize) -> String {
     out
 }
 
-fn spawn_bool_field(commands: &mut Commands, parent: Entity, label: &str, checked: bool) {
+fn spawn_mode_chips(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    options: &[(&str, &str)],
+    current: &str,
+) {
+    let label_str = label.to_string();
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                }
+                Children [
+                    Text({label_str})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                ]
+            ]
+        })
+        .id();
+    let chips = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: 1.0,
+                min_width: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(4),
+            }
+        })
+        .id();
+    for &(val, display_lbl) in options {
+        let active = val == current;
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(8), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                QuickPickChip {
+                    binding: FieldBinding::ModeSelect,
+                    value: {val.to_string()},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_quick_pick_chip_press)
+                Children [
+                    Text({display_lbl.to_string()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(chips).add_child(chip);
+    }
+    commands.entity(row).add_child(chips);
+    commands.entity(parent).add_child(row);
+}
+
+fn normalize_texture_id(rel_path: &str) -> String {
+    let s = rel_path.strip_prefix("textures/").unwrap_or(rel_path);
+    s.strip_suffix(".texture.hson").unwrap_or(s).to_string()
+}
+
+fn normalize_character_id(rel_path: &str) -> String {
+    let s = rel_path.strip_prefix("characters/").unwrap_or(rel_path);
+    s.strip_suffix(".char.hson").unwrap_or(s).to_string()
+}
+
+fn normalize_audio_id(rel_path: &str) -> String {
+    for ext in [".ogg", ".wav", ".flac", ".mp3"] {
+        if let Some(stripped) = rel_path.strip_suffix(ext) {
+            return stripped.to_string();
+        }
+    }
+    rel_path.to_string()
+}
+
+fn spawn_bool_field(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    binding: FieldBinding,
+    checked: bool,
+) {
     let label_str = label.to_string();
     let row = commands
         .spawn_scene(bsn! {
@@ -1170,7 +1573,7 @@ fn spawn_bool_field(commands: &mut Commands, parent: Entity, label: &str, checke
                 @FeathersCheckbox {
                     @caption: bsn! { @caption({label_str}) },
                 }
-                FieldBinding::BoolFlag
+                binding
                 on(on_field_bool_changed)
             ]
         })
@@ -1190,14 +1593,26 @@ fn spawn_bool_field(commands: &mut Commands, parent: Entity, label: &str, checke
 }
 
 fn spawn_project_overview(commands: &mut Commands, parent: Entity, project: &EditorProject) {
-    let header_info = format!(
-        "Root: {}\nStartup: {}\nScripts: {}  |  Textures: {}  |  Audio: {}",
+    let mut header_info = format!(
+        "Workspace: {}\nAssets: {}\nResolution: {}×{}  |  Startup: {}\nScripts: {}  |  Textures: {}  |  Audio: {}",
+        project.workspace_root.display(),
         project.root.display(),
+        project.canvas_size.0,
+        project.canvas_size.1,
         project.startup_script,
         project.documents.len(),
         project.assets.textures.len(),
         project.assets.audio.len(),
     );
+    if let Some(icon) = &project.settings_icon {
+        header_info.push_str(&format!("\nIcon: {icon}"));
+    }
+    if !project.metadata.author.is_empty() {
+        header_info.push_str(&format!("\nAuthor: {}", project.metadata.author));
+    }
+    if !project.metadata.description.is_empty() {
+        header_info.push_str(&format!("\nDescription: {}", project.metadata.description));
+    }
     let summary = commands
         .spawn_scene(bsn! {
             Node {

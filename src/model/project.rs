@@ -11,10 +11,26 @@ use hiraku_script::ScriptSource;
 
 use super::command_list::{
     CommandFields, CommandItem, NewCommandPreset, apply_command_edit, delete_command,
-    insert_command_after, insert_command_into_block, insert_option_into_choice,
-    move_top_level_command, parse_command_list,
+    insert_command_after, insert_command_into_block, insert_else_into_if,
+    insert_option_into_choice, move_top_level_command, parse_command_list,
 };
-use super::graph::{StoryGraph, build_story_graph, compute_auto_layout};
+use super::graph::{
+    StoryGraph, build_story_graph, compute_auto_layout, compute_script_may_return,
+    display_script_name, find_unreachable_after_navigation, nested_story_folder,
+};
+use super::workspace::{
+    ProjectMetadata, ProjectStructure, WorkspaceSession, load_project_metadata,
+    load_workspace_session, read_runtime_settings_summary, save_project_metadata,
+    save_workspace_session, scope_key,
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GraphScope {
+    #[default]
+    Root,
+    Folder(String),
+    Script(String),
+}
 
 #[derive(Clone, Debug)]
 pub struct ScriptDocument {
@@ -193,21 +209,36 @@ pub struct GlobalSearchHit {
 
 #[derive(Resource)]
 pub struct EditorProject {
+    /// Runtime assets directory (`<workspace>/project/` for Workspace projects, or `<dir>` for legacy projects).
     pub root: PathBuf,
+    /// Top-level workspace directory (`<workspace>/` for Workspace projects, or `<dir>` for legacy projects).
+    pub workspace_root: PathBuf,
+    pub structure: ProjectStructure,
+    pub metadata: ProjectMetadata,
+    /// Per-scope user-arranged graph node positions (`"root"`, `"folder:..."`, `"script:..."`).
+    pub scoped_positions: BTreeMap<String, BTreeMap<String, Vec2>>,
+    pub initial_session: WorkspaceSession,
+    pub metadata_dirty: bool,
+    pub session_dirty: bool,
     pub name: String,
+    pub settings_icon: Option<String>,
+    pub canvas_size: (u32, u32),
     pub startup_script: String,
     pub documents: BTreeMap<String, ScriptDocument>,
     pub open_tabs: Vec<String>,
     pub active_tab: Option<String>,
     pub selected_command: Option<usize>,
     pub selected_graph_node: Option<String>,
-    pub graph_folder_scope: Option<String>,
+    pub graph_scope: GraphScope,
+    pub expand_all_if_blocks: bool,
     pub show_call_wires: bool,
     pub show_line_numbers: bool,
+    pub pending_scroll_to_command: Option<usize>,
     pub script_view_mode: ScriptViewMode,
     pub layout_preset: LayoutPreset,
     pub search_query: String,
     pub graph: StoryGraph,
+    pub script_may_return: BTreeMap<String, bool>,
     pub node_positions: BTreeMap<String, Vec2>,
     pub assets: AssetCatalogIndex,
     pub diagnostics: Vec<EditorDiagnostic>,
@@ -223,20 +254,38 @@ pub struct EditorProject {
 }
 
 impl EditorProject {
-    pub fn load_directory(root: impl AsRef<Path>) -> Self {
-        let root = root.as_ref().to_path_buf();
-        let settings_meta = read_settings_hints(&root);
-        let name = settings_meta
+    pub fn load_directory(dir: impl AsRef<Path>) -> Self {
+        let dir_path = dir.as_ref();
+        let canonical = fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
+        let structure = ProjectStructure::detect(&canonical).unwrap_or_else(|| {
+            ProjectStructure {
+                workspace_root: canonical.clone(),
+                assets_dir: canonical.join("project"),
+                temp_dir: canonical.join("temp"),
+                build_dir: canonical.join("build"),
+            }
+        });
+        let workspace_root = structure.display_root().to_path_buf();
+        let root = structure.assets_dir().to_path_buf();
+
+        let metadata = load_project_metadata(&structure.project_manifest_path()).unwrap_or_default();
+        let scoped_positions = metadata.graph_positions.clone();
+
+        let session = load_workspace_session(&structure.workspace_session_path()).unwrap_or_default();
+        let settings_summary = read_runtime_settings_summary(&root.join("settings.hson"));
+        let name = settings_summary
             .name
             .or_else(|| {
-                root.file_name()
+                workspace_root
+                    .file_name()
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
             })
             .unwrap_or_else(|| "Untitled Project".to_string());
-
-        let startup_script = settings_meta
+        let settings_icon = settings_summary.icon;
+        let canvas_size = settings_summary.canvas_size.unwrap_or((1920, 1080));
+        let startup_script = settings_summary
             .startup
             .unwrap_or_else(|| "startup.hks".into());
 
@@ -248,23 +297,59 @@ impl EditorProject {
         assets.audio.sort();
         assets.ui_scripts.sort();
 
-        // Pick sensible initial open tabs: startup + first non-module story script.
-        let mut open_tabs = Vec::new();
-        if documents.contains_key(&startup_script) {
-            open_tabs.push(startup_script.clone());
-        }
-        if let Some(entry) = documents
+        // Restore previously open tabs from `temp/workspace.hson` when still valid;
+        // otherwise open startup + first non-module story script.
+        let mut open_tabs: Vec<String> = session
+            .open_tabs
             .iter()
-            .find(|(p, d)| {
-                p.as_str() != startup_script
-                    && !hiraku_ui::is_ui_source_path(p)
-                    && !super::graph::is_library_module(&d.source)
-            })
-            .map(|(p, _)| p.clone())
-        {
-            open_tabs.push(entry);
+            .filter(|p| documents.contains_key(p.as_str()))
+            .cloned()
+            .collect();
+        if open_tabs.is_empty() {
+            if documents.contains_key(&startup_script) {
+                open_tabs.push(startup_script.clone());
+            }
+            if let Some(entry) = documents
+                .iter()
+                .find(|(p, d)| {
+                    p.as_str() != startup_script
+                        && !hiraku_ui::is_ui_source_path(p)
+                        && !super::graph::is_library_module(&d.source)
+                })
+                .map(|(p, _)| p.clone())
+            {
+                open_tabs.push(entry);
+            }
         }
-        let active_tab = open_tabs.last().cloned().or_else(|| open_tabs.first().cloned());
+        let active_tab = session
+            .active_tab
+            .as_ref()
+            .filter(|p| open_tabs.iter().any(|t| t == *p))
+            .cloned()
+            .or_else(|| open_tabs.last().cloned())
+            .or_else(|| open_tabs.first().cloned());
+
+        // Validate restored graph scope against loaded documents.
+        let graph_scope = match &session.graph_scope {
+            GraphScope::Root => GraphScope::Root,
+            GraphScope::Folder(f) => {
+                let exists = documents
+                    .keys()
+                    .any(|k| nested_story_folder(k).as_deref() == Some(f.as_str()));
+                if exists {
+                    GraphScope::Folder(f.clone())
+                } else {
+                    GraphScope::Root
+                }
+            }
+            GraphScope::Script(s) => {
+                if documents.contains_key(s.as_str()) && !hiraku_ui::is_ui_source_path(s) {
+                    GraphScope::Script(s.clone())
+                } else {
+                    GraphScope::Root
+                }
+            }
+        };
 
         // Lazily parse only the active tab on startup so 100+ script projects open instantaneously.
         if let Some(active) = active_tab.as_deref()
@@ -274,7 +359,12 @@ impl EditorProject {
         }
 
         let source_map = source_snapshot(&documents);
-        let graph = build_story_graph(&source_map, &startup_script, &BTreeMap::new());
+        let script_may_return = compute_script_may_return(&source_map);
+        let saved_root_positions = scoped_positions
+            .get("root")
+            .cloned()
+            .unwrap_or_default();
+        let graph = build_story_graph(&source_map, &startup_script, &saved_root_positions);
         let node_positions = graph
             .nodes
             .iter()
@@ -303,20 +393,32 @@ impl EditorProject {
 
         Self {
             root,
+            workspace_root,
+            structure,
+            metadata,
+            scoped_positions,
+            metadata_dirty: false,
+            session_dirty: false,
             name,
+            settings_icon,
+            canvas_size,
             startup_script,
             documents,
             open_tabs,
             active_tab,
             selected_command,
             selected_graph_node,
-            graph_folder_scope: None,
-            show_call_wires: false,
-            show_line_numbers: true,
+            graph_scope,
+            expand_all_if_blocks: session.expand_all_if_blocks,
+            show_call_wires: session.show_call_wires,
+            show_line_numbers: session.show_line_numbers,
+            pending_scroll_to_command: None,
             script_view_mode: ScriptViewMode::Commands,
-            layout_preset: LayoutPreset::Wide,
+            layout_preset: session.layout_preset,
+            initial_session: session,
             search_query: String::new(),
             graph,
+            script_may_return,
             node_positions,
             assets,
             diagnostics: Vec::new(),
@@ -446,6 +548,7 @@ impl EditorProject {
             .graph
             .node_for_script(path)
             .map(ToString::to_string);
+        self.session_dirty = true;
         self.bump();
     }
 
@@ -467,6 +570,7 @@ impl EditorProject {
                 .active_doc()
                 .and_then(|d| (!d.commands.is_empty()).then_some(0));
         }
+        self.session_dirty = true;
         self.bump();
     }
 
@@ -478,6 +582,75 @@ impl EditorProject {
     pub fn select_graph_node(&mut self, node_id: Option<String>) {
         self.selected_graph_node = node_id;
         self.bump();
+    }
+
+    pub fn enter_folder_scope(&mut self, folder: String) {
+        self.log_info(format!("Opened folder: Home > {folder}"));
+        self.graph_scope = GraphScope::Folder(folder);
+        self.session_dirty = true;
+        self.bump_graph();
+    }
+
+    pub fn enter_script_scope(&mut self, path: String) {
+        if !self.documents.contains_key(&path) || hiraku_ui::is_ui_source_path(&path) {
+            return;
+        }
+        self.open_script(&path);
+        let name = display_script_name(&path);
+        if let Some(folder) = nested_story_folder(&path) {
+            self.log_info(format!("Script CFG: Home > {folder} > {name}"));
+        } else {
+            self.log_info(format!("Script CFG: Home > {name}"));
+        }
+        self.graph_scope = GraphScope::Script(path);
+        self.session_dirty = true;
+        self.bump_graph();
+    }
+
+    /// Steps up one level in the 3-level Story Graph hierarchy (`Script -> Folder -> Root`).
+    pub fn step_up_graph_scope(&mut self) -> bool {
+        match self.graph_scope.clone() {
+            GraphScope::Root => false,
+            GraphScope::Folder(_) => {
+                self.graph_scope = GraphScope::Root;
+                self.session_dirty = true;
+                self.log_info("Graph scope: Home");
+                self.bump_graph();
+                true
+            }
+            GraphScope::Script(path) => {
+                if let Some(folder) = nested_story_folder(&path) {
+                    self.log_info(format!("Graph scope: Home > {folder}"));
+                    self.graph_scope = GraphScope::Folder(folder);
+                } else {
+                    self.log_info("Graph scope: Home");
+                    self.graph_scope = GraphScope::Root;
+                }
+                self.session_dirty = true;
+                self.bump_graph();
+                true
+            }
+        }
+    }
+
+    /// Selects the first command covering `line` in `script_path` and requests Command List auto-scroll.
+    pub fn jump_to_script_line(&mut self, script_path: &str, line: usize) {
+        if self.active_tab.as_deref() != Some(script_path) {
+            self.open_script(script_path);
+        }
+        if let Some(doc) = self.documents.get(script_path) {
+            let best = doc
+                .commands
+                .iter()
+                .find(|c| c.line >= line)
+                .or_else(|| doc.commands.iter().filter(|c| c.line <= line).max_by_key(|c| c.line))
+                .or_else(|| doc.commands.first());
+            if let Some(cmd) = best {
+                self.selected_command = Some(cmd.id);
+                self.pending_scroll_to_command = Some(cmd.id);
+                self.bump();
+            }
+        }
     }
 
     pub fn update_selected_command_fields(&mut self, fields: CommandFields) -> bool {
@@ -551,11 +724,16 @@ impl EditorProject {
             CommandFields::Navigate { .. }
                 | CommandFields::Choice { .. }
                 | CommandFields::ChoiceOption { .. }
+                | CommandFields::If { .. }
+                | CommandFields::Else
                 | CommandFields::Raw { .. }
                 | CommandFields::Comment { .. }
         );
         if affects_graph {
             self.rebuild_graph();
+        } else if matches!(&self.graph_scope, GraphScope::Script(p) if p == &path) {
+            // Keep Level-3 Basic Block preview lines & line ranges live while editing.
+            self.graph_revision = self.graph_revision.wrapping_add(1);
         }
         self.bump();
         true
@@ -632,6 +810,42 @@ impl EditorProject {
         self.save_path_silent(&path);
         self.rebuild_graph();
         self.log_info("Added choice option");
+        self.bump();
+    }
+
+    pub fn add_else_to_selected_if(&mut self) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let Some(sel) = self.selected_command else {
+            return;
+        };
+        let next_source = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            let Some(item) = doc.commands.get(sel) else {
+                return;
+            };
+            insert_else_into_if(&doc.source, item)
+        };
+        let Some(next_source) = next_source else {
+            return;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            if let Some(else_cmd) = doc
+                .commands
+                .iter()
+                .skip(sel + 1)
+                .find(|c| c.fields == CommandFields::Else)
+            {
+                self.selected_command = Some(else_cmd.id);
+            }
+        }
+        self.save_path_silent(&path);
+        self.rebuild_graph();
+        self.log_info("Added else branch");
         self.bump();
     }
 
@@ -900,6 +1114,10 @@ impl EditorProject {
     }
 
     pub fn create_new_script(&mut self, folder: Option<&str>) {
+        self.create_new_script_at(folder, None);
+    }
+
+    pub fn create_new_script_at(&mut self, folder: Option<&str>, position: Option<Vec2>) -> String {
         let prefix = match folder {
             Some(f) if !f.is_empty() => format!("scripts/{f}"),
             _ => "scripts".to_string(),
@@ -915,15 +1133,59 @@ impl EditorProject {
         let initial = format!(
             "// New scene created in Hiraku Editor.\n\"Narrator\": \"Scene {idx} begins.\"\n"
         );
-        self.documents
-            .insert(path.clone(), ScriptDocument::from_source(path.clone(), initial, true));
+        // Write new script directly to disk so live preview & diagnostics see it immediately.
+        let full = self.root.join(&path);
+        let mut wrote_disk = false;
+        if let Some(parent) = full.parent()
+            && fs::create_dir_all(parent).is_ok()
+            && fs::write(&full, &initial).is_ok()
+        {
+            wrote_disk = true;
+        }
+        self.documents.insert(
+            path.clone(),
+            ScriptDocument::from_source(path.clone(), initial, !wrote_disk),
+        );
+        if let Some(pos) = position {
+            match (&self.graph_scope, folder) {
+                (GraphScope::Folder(active_f), Some(f)) if active_f == f => {
+                    let key = scope_key(&self.graph_scope);
+                    self.scoped_positions
+                        .entry(key)
+                        .or_default()
+                        .insert(format!("script:{path}"), pos);
+                }
+                (_, Some(f)) if !f.is_empty() => {
+                    let node_id = format!("folder:{f}");
+                    self.scoped_positions
+                        .entry("root".to_string())
+                        .or_default()
+                        .insert(node_id.clone(), pos);
+                    self.node_positions.insert(node_id, pos);
+                }
+                _ => {
+                    let node_id = format!("script:{path}");
+                    self.scoped_positions
+                        .entry("root".to_string())
+                        .or_default()
+                        .insert(node_id.clone(), pos);
+                    self.node_positions.insert(node_id, pos);
+                }
+            }
+            self.metadata_dirty = true;
+        }
         self.rebuild_graph();
         self.open_script(&path);
-        self.log_info(format!("Created {path} (unsaved)"));
-        self.bump();
+        self.log_info(format!("Created {path}"));
+        self.bump_graph();
+        path
     }
 
     pub fn create_new_folder_script(&mut self) {
+        self.create_new_folder_script_at(None);
+    }
+
+    pub fn create_new_folder_script_at(&mut self, position: Option<Vec2>) -> String {
         let mut idx = 1usize;
         let folder = loop {
             let candidate = format!("route_{idx}");
@@ -933,7 +1195,105 @@ impl EditorProject {
             }
             idx += 1;
         };
-        self.create_new_script(Some(&folder));
+        self.create_new_script_at(Some(&folder), position)
+    }
+
+    pub fn delete_script(&mut self, path: &str) -> bool {
+        if path == self.startup_script {
+            self.log_warn(format!("Cannot delete startup script `{path}`"));
+            self.bump();
+            return false;
+        }
+        if self.documents.remove(path).is_none() {
+            return false;
+        }
+        let full = self.root.join(path);
+        if full.is_file()
+            && let Err(err) = fs::remove_file(&full)
+        {
+            self.log_warn(format!("Could not remove {} from disk: {err}", full.display()));
+        }
+        // Clean up empty nested story folder on disk if all scripts inside it were deleted.
+        if let Some(folder) = nested_story_folder(path) {
+            let folder_dir = self.root.join("scripts").join(&folder);
+            if folder_dir.is_dir()
+                && fs::read_dir(&folder_dir).is_ok_and(|mut it| it.next().is_none())
+            {
+                let _ = fs::remove_dir(&folder_dir);
+            }
+        }
+        self.open_tabs.retain(|t| t != path);
+        if self.active_tab.as_deref() == Some(path) {
+            if self.open_tabs.is_empty()
+                && let Some(fallback) = self
+                    .documents
+                    .contains_key(&self.startup_script)
+                    .then(|| self.startup_script.clone())
+                    .or_else(|| self.documents.keys().next().cloned())
+            {
+                self.open_tabs.push(fallback);
+            }
+            self.active_tab = self.open_tabs.last().cloned();
+            if let Some(doc) = self.active_doc_mut() {
+                doc.ensure_parsed();
+            }
+            self.selected_command = self
+                .active_doc()
+                .and_then(|d| (!d.commands.is_empty()).then_some(0));
+        }
+        if matches!(&self.graph_scope, GraphScope::Script(p) if p == path) {
+            self.step_up_graph_scope();
+        }
+        let node_id = format!("script:{path}");
+        self.node_positions.remove(&node_id);
+        for scope_map in self.scoped_positions.values_mut() {
+            scope_map.remove(&node_id);
+        }
+        self.scoped_positions.remove(&format!("script:{path}"));
+        if self.selected_graph_node.as_deref() == Some(node_id.as_str()) {
+            self.selected_graph_node = None;
+        }
+        self.metadata_dirty = true;
+        self.session_dirty = true;
+        self.rebuild_graph();
+        self.log_info(format!("Deleted {path}"));
+        self.bump_graph();
+        true
+    }
+
+    pub fn delete_folder(&mut self, folder: &str) -> usize {
+        let targets: Vec<String> = self
+            .documents
+            .keys()
+            .filter(|p| {
+                nested_story_folder(p).as_deref() == Some(folder)
+                    && p.as_str() != self.startup_script
+            })
+            .cloned()
+            .collect();
+        let mut deleted = 0usize;
+        for path in targets {
+            if self.delete_script(&path) {
+                deleted += 1;
+            }
+        }
+        if deleted > 0 {
+            let folder_node_id = format!("folder:{folder}");
+            self.node_positions.remove(&folder_node_id);
+            for scope_map in self.scoped_positions.values_mut() {
+                scope_map.remove(&folder_node_id);
+            }
+            self.scoped_positions.remove(&folder_node_id);
+            if matches!(&self.graph_scope, GraphScope::Folder(f) if f == folder) {
+                self.graph_scope = GraphScope::Root;
+            }
+            self.metadata_dirty = true;
+            self.session_dirty = true;
+            self.rebuild_graph();
+            self.log_info(format!("Deleted folder `{folder}` ({deleted} script(s))"));
+            self.bump_graph();
+        }
+        deleted
     }
 
     pub fn undo_active(&mut self) -> bool {
@@ -1030,8 +1390,27 @@ impl EditorProject {
             })
             .collect();
 
+        let snapshot = source_snapshot(&self.documents);
+        let unreachable_warnings =
+            find_unreachable_after_navigation(&snapshot, &self.script_may_return);
+        for w in &unreachable_warnings {
+            self.push_log(
+                LogLevel::Warn,
+                format!("{}:{} — {}", w.path, w.line, w.message),
+                Some(w.path.clone()),
+                Some(w.line),
+            );
+        }
+
         if self.diagnostics.is_empty() {
-            self.log_info("Check passed: 0 issues");
+            if unreachable_warnings.is_empty() {
+                self.log_info("Check passed: 0 issues");
+            } else {
+                self.log_warn(format!(
+                    "Check passed: 0 errors, {} unreachable warning(s)",
+                    unreachable_warnings.len()
+                ));
+            }
         } else {
             let count = self.diagnostics.len();
             self.log_error(format!("Check found {count} issue(s)"));
@@ -1090,8 +1469,75 @@ impl EditorProject {
         self.bump();
     }
 
+    pub fn set_node_position(&mut self, node_id: String, pos: Vec2) {
+        let key = scope_key(&self.graph_scope);
+        self.scoped_positions
+            .entry(key)
+            .or_default()
+            .insert(node_id.clone(), pos);
+        if self.graph_scope == GraphScope::Root {
+            self.node_positions.insert(node_id.clone(), pos);
+            if let Some(node) = self.graph.node_mut(&node_id) {
+                node.position = pos;
+            }
+        }
+        self.metadata_dirty = true;
+    }
+
+    pub fn positions_for_scope(&self, scope: &GraphScope) -> Option<&BTreeMap<String, Vec2>> {
+        self.scoped_positions.get(&scope_key(scope))
+    }
+
+    pub fn persist_metadata_and_session(
+        &mut self,
+        left_width: f32,
+        right_width: f32,
+        viewport_ratio: f32,
+    ) {
+        if self.metadata_dirty {
+            self.metadata.graph_positions = self.scoped_positions.clone();
+            let target = self.structure.project_manifest_path();
+            if let Err(err) = save_project_metadata(&target, &self.metadata) {
+                self.log_warn(format!("Could not save editor metadata: {err}"));
+            } else {
+                self.metadata_dirty = false;
+            }
+        }
+        if self.session_dirty {
+            let session = WorkspaceSession {
+                open_tabs: self.open_tabs.clone(),
+                active_tab: self.active_tab.clone(),
+                graph_scope: self.graph_scope.clone(),
+                show_call_wires: self.show_call_wires,
+                expand_all_if_blocks: self.expand_all_if_blocks,
+                show_line_numbers: self.show_line_numbers,
+                layout_preset: self.layout_preset,
+                left_width,
+                right_width,
+                viewport_ratio,
+            };
+            let target = self.structure.workspace_session_path();
+            if let Err(err) = save_workspace_session(&target, &session) {
+                self.log_warn(format!("Could not save workspace session: {err}"));
+            } else {
+                self.session_dirty = false;
+            }
+        }
+    }
+
+    pub fn flush_metadata_and_session(
+        &mut self,
+        left_width: f32,
+        right_width: f32,
+        viewport_ratio: f32,
+    ) {
+        self.session_dirty = true;
+        self.persist_metadata_and_session(left_width, right_width, viewport_ratio);
+    }
+
     pub fn rebuild_graph(&mut self) {
         let snapshot = source_snapshot(&self.documents);
+        self.script_may_return = compute_script_may_return(&snapshot);
         self.graph = build_story_graph(&snapshot, &self.startup_script, &self.node_positions);
         for node in &self.graph.nodes {
             self.node_positions
@@ -1102,11 +1548,16 @@ impl EditorProject {
     }
 
     pub fn auto_layout_graph(&mut self) {
-        compute_auto_layout(&mut self.graph, &self.startup_script);
-        self.node_positions.clear();
-        for node in &self.graph.nodes {
-            self.node_positions.insert(node.id.clone(), node.position);
+        let key = scope_key(&self.graph_scope);
+        self.scoped_positions.remove(&key);
+        if self.graph_scope == GraphScope::Root {
+            compute_auto_layout(&mut self.graph, &self.startup_script);
+            self.node_positions.clear();
+            for node in &self.graph.nodes {
+                self.node_positions.insert(node.id.clone(), node.position);
+            }
         }
+        self.metadata_dirty = true;
         self.log_info("Auto-arranged Story Graph");
         self.bump_graph();
     }
@@ -1116,47 +1567,6 @@ fn source_snapshot(docs: &BTreeMap<String, ScriptDocument>) -> BTreeMap<String, 
     docs.iter()
         .map(|(k, v)| (k.clone(), v.source.clone()))
         .collect()
-}
-
-#[derive(Default)]
-struct SettingsHints {
-    name: Option<String>,
-    startup: Option<String>,
-}
-
-fn read_settings_hints(root: &Path) -> SettingsHints {
-    let Ok(settings_text) = fs::read_to_string(root.join("settings.hson")) else {
-        return SettingsHints::default();
-    };
-    if let Ok(map) = hiraku_script::hson::from_str::<hiraku_script::hson::HsonMap>(&settings_text) {
-        let take_str = |key: &str| match map.get(key) {
-            Some(hiraku_script::hson::HsonValue::String(s)) => {
-                let t = s.trim();
-                (!t.is_empty()).then(|| t.to_string())
-            }
-            _ => None,
-        };
-        return SettingsHints {
-            name: take_str("name"),
-            startup: take_str("startup"),
-        };
-    }
-    let mut hints = SettingsHints::default();
-    for line in settings_text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("startup:") {
-            let val = rest.trim().trim_end_matches(',').trim().trim_matches('"');
-            if !val.is_empty() {
-                hints.startup = Some(val.to_string());
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("name:") {
-            let val = rest.trim().trim_end_matches(',').trim().trim_matches('"');
-            if !val.is_empty() {
-                hints.name = Some(val.to_string());
-            }
-        }
-    }
-    hints
 }
 
 fn byte_offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
@@ -1231,6 +1641,7 @@ mod tests {
     fn loads_demo_project_and_passes_engine_diagnostics() {
         let demo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project");
         let mut project = EditorProject::load_directory(&demo_dir);
+        assert_eq!(project.root, demo_dir.join("project"));
         assert!(project.documents.contains_key("startup.hks"));
         assert!(project.documents.contains_key("scripts/entry.hks"));
         assert!(project.graph.nodes.len() >= 5);
@@ -1240,8 +1651,12 @@ mod tests {
             "demo_project diagnostics: {:?}",
             project.diagnostics
         );
-        hiraku_engine::validate_configured_story_project(&demo_dir, "settings.hson", "startup.hks")
-            .expect("demo_project should pass full hiraku_engine validation");
+        hiraku_engine::validate_configured_story_project(
+            &project.root,
+            "settings.hson",
+            "startup.hks",
+        )
+        .expect("demo_project/project should pass full hiraku_engine validation");
     }
 
     #[test]
@@ -1261,5 +1676,75 @@ mod tests {
 
         assert!(project.redo_active());
         assert!(project.has_dirty_documents());
+    }
+
+    #[test]
+    fn scaffolded_workspace_validates_with_engine_and_persists_node_positions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_scaffold_engine_test_{}",
+            super::super::workspace::unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let ws_root =
+            super::super::workspace::scaffold_new_project(&tmp, "Moonlit Tale", (1920, 1080))
+                .expect("scaffold project");
+        let mut project = EditorProject::load_directory(&ws_root);
+        assert_eq!(project.workspace_root, ws_root);
+        assert_eq!(project.root, ws_root.join("project"));
+        assert_eq!(project.name, "Moonlit Tale");
+        assert_eq!(project.canvas_size, (1920, 1080));
+
+        project.run_diagnostics();
+        assert!(
+            project.diagnostics.is_empty(),
+            "scaffolded project diagnostics: {:?}",
+            project.diagnostics
+        );
+        hiraku_engine::validate_configured_story_project(
+            &project.root,
+            "settings.hson",
+            "startup.hks",
+        )
+        .expect("scaffolded project/ should pass full hiraku_engine validation");
+
+        // Drag a node in Root scope and one in Script scope, then persist & reload.
+        project.set_node_position("script:startup.hks".into(), Vec2::new(412.0, 228.0));
+        project.enter_script_scope("scripts/entry.hks".into());
+        project.set_node_position("block:0".into(), Vec2::new(64.0, 96.0));
+        project.persist_metadata_and_session(360.0, 320.0, 0.45);
+
+        let reloaded = EditorProject::load_directory(&ws_root);
+        assert_eq!(
+            reloaded.node_positions.get("script:startup.hks").copied(),
+            Some(Vec2::new(412.0, 228.0))
+        );
+        assert_eq!(
+            reloaded.graph_scope,
+            GraphScope::Script("scripts/entry.hks".into())
+        );
+        assert_eq!(
+            reloaded
+                .positions_for_scope(&GraphScope::Script("scripts/entry.hks".into()))
+                .and_then(|m| m.get("block:0").copied()),
+            Some(Vec2::new(64.0, 96.0))
+        );
+        assert_eq!(reloaded.initial_session.left_width, 360.0);
+
+        // Create script at specific world position, then delete it (and verify startup is protected).
+        let mut p2 = EditorProject::load_directory(&ws_root);
+        let created = p2.create_new_script_at(None, Some(Vec2::new(777.0, 333.0)));
+        assert!(p2.root.join(&created).is_file());
+        assert_eq!(
+            p2.node_positions.get(&format!("script:{created}")).copied(),
+            Some(Vec2::new(777.0, 333.0))
+        );
+        assert!(!p2.delete_script("startup.hks"), "startup script must be protected");
+        assert!(p2.delete_script(&created));
+        assert!(!p2.documents.contains_key(&created));
+        assert!(!p2.root.join(&created).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

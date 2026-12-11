@@ -17,6 +17,7 @@ struct ConnectionUniforms {
     dash_count: f32,
     dash_ratio: f32,
     dash_offset: f32,
+    fade_end: f32,
 };
 
 @group(1) @binding(0)
@@ -140,5 +141,8 @@ fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
         rgb = rgb + vec3<f32>(pulse, pulse, pulse);
     }
 
-    return vec4<f32>(rgb, u.color.a * alpha * dash_alpha);
+    // Smooth opacity fade to 0.0 at the outer tip for external-script exit rays in Script CFG view.
+    let end_fade = mix(1.0, 1.0 - smoothstep(0.08, 1.0, t_curve), u.fade_end);
+
+    return vec4<f32>(rgb, u.color.a * alpha * dash_alpha * end_fade);
 }

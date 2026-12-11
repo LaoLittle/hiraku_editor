@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use hiraku_script::ast::{BinaryOp, Expr, ExprKind, Stmt};
+use hiraku_script::ast::{BinaryOp, Block, Expr, ExprKind, Stmt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandKind {
@@ -76,17 +76,29 @@ pub enum CommandFields {
         asset: String,
         transition: String,
         duration: String,
+        awaited: bool,
     },
     Character {
         name: String,
         pose: String,
         slot: String,
+        visibility: String,
         duration: String,
+        awaited: bool,
     },
     Audio {
         kind: String,
         track: String,
+        channel: String,
+        volume: String,
         duration: String,
+        awaited: bool,
+    },
+    AudioStop {
+        is_bgm: bool,
+        channel: String,
+        duration: String,
+        awaited: bool,
     },
     Choice {
         prompt: String,
@@ -96,8 +108,17 @@ pub enum CommandFields {
         enable: String,
         params: String,
     },
+    If {
+        condition: String,
+        is_else_if: bool,
+        has_else: bool,
+    },
+    Else,
     Wait {
         duration: String,
+        unscaled: bool,
+        interruptible: bool,
+        awaited: bool,
     },
     Navigate {
         is_call: bool,
@@ -107,6 +128,10 @@ pub enum CommandFields {
     Variable {
         mutable: bool,
         name: String,
+        expr: String,
+    },
+    Assign {
+        target: String,
         expr: String,
     },
     Raw {
@@ -133,6 +158,7 @@ pub enum NewCommandPreset {
     Character,
     Audio,
     Choice,
+    If,
     Wait,
     Navigate,
     Variable,
@@ -140,12 +166,13 @@ pub enum NewCommandPreset {
 }
 
 impl NewCommandPreset {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Dialogue,
         Self::Background,
         Self::Character,
         Self::Audio,
         Self::Choice,
+        Self::If,
         Self::Wait,
         Self::Navigate,
         Self::Variable,
@@ -159,6 +186,7 @@ impl NewCommandPreset {
             Self::Character => "Character",
             Self::Audio => "BGM Audio",
             Self::Choice => "Choice Block",
+            Self::If => "If Branch",
             Self::Wait => "Wait / Delay",
             Self::Navigate => "Goto Script",
             Self::Variable => "Variable",
@@ -175,6 +203,7 @@ impl NewCommandPreset {
             Self::Choice => {
                 "choice {\n    option(\"Option A\") {\n        \"Narrator\": \"You chose A.\"\n    }\n    option(\"Option B\") {\n        \"Narrator\": \"You chose B.\"\n    }\n}"
             }
+            Self::If => "if flag {\n    \"Narrator\": \"Condition matched.\"\n}",
             Self::Wait => "delay().time(500ms).await()",
             Self::Navigate => "story.goto(\"entry.hks\")",
             Self::Variable => "let flag = true",
@@ -345,9 +374,8 @@ fn collect_stmt(
                 line: line_idx.line_at(span.start),
                 summary: format!("{target_src} = {val_summary}"),
                 raw_source: slice(source, span.start..span.end),
-                fields: CommandFields::Variable {
-                    mutable: true,
-                    name: target_src,
+                fields: CommandFields::Assign {
+                    target: target_src,
                     expr: val_src,
                 },
             });
@@ -358,27 +386,7 @@ fn collect_stmt(
             else_block,
             span,
         } => {
-            let cond_src = slice(source, condition.span.start..condition.span.end);
-            out.push(CommandItem {
-                id: 0,
-                indent,
-                kind: CommandKind::ControlFlow,
-                span: span.start..span.end,
-                line: line_idx.line_at(span.start),
-                summary: format!("if {cond_src}"),
-                raw_source: slice(source, span.start..span.end),
-                fields: CommandFields::Raw {
-                    code: slice(source, span.start..span.end),
-                },
-            });
-            for child in &then_block.statements {
-                collect_stmt(source, line_idx, child, indent + 1, out);
-            }
-            if let Some(else_blk) = else_block {
-                for child in &else_blk.statements {
-                    collect_stmt(source, line_idx, child, indent + 1, out);
-                }
-            }
+            collect_if_stmt(source, line_idx, condition, then_block, else_block.as_ref(), span.start..span.end, indent, false, out);
         }
         Stmt::While {
             condition,
@@ -439,6 +447,76 @@ fn collect_stmt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_if_stmt(
+    source: &str,
+    line_idx: &LineIndex,
+    condition: &Expr,
+    then_block: &Block,
+    else_block: Option<&Block>,
+    span: Range<usize>,
+    indent: usize,
+    is_else_if: bool,
+    out: &mut Vec<CommandItem>,
+) {
+    let cond_src = slice(source, condition.span.start..condition.span.end);
+    let prefix = if is_else_if { "else if" } else { "if" };
+    out.push(CommandItem {
+        id: 0,
+        indent,
+        kind: CommandKind::ControlFlow,
+        span: span.clone(),
+        line: line_idx.line_at(span.start),
+        summary: format!("{prefix} {cond_src}"),
+        raw_source: slice(source, span),
+        fields: CommandFields::If {
+            condition: cond_src,
+            is_else_if,
+            has_else: else_block.is_some(),
+        },
+    });
+    for child in &then_block.statements {
+        collect_stmt(source, line_idx, child, indent + 1, out);
+    }
+    if let Some(else_blk) = else_block {
+        if else_blk.statements.len() == 1
+            && let Stmt::If {
+                condition: next_cond,
+                then_block: next_then,
+                else_block: next_else,
+                span: next_span,
+            } = &else_blk.statements[0]
+        {
+            collect_if_stmt(
+                source,
+                line_idx,
+                next_cond,
+                next_then,
+                next_else.as_ref(),
+                next_span.start..next_span.end,
+                indent,
+                true,
+                out,
+            );
+        } else {
+            let else_span = else_blk.span.start..else_blk.span.end;
+            out.push(CommandItem {
+                id: 0,
+                indent,
+                kind: CommandKind::ControlFlow,
+                span: else_span.clone(),
+                line: line_idx.line_at(else_span.start),
+                summary: "else".to_string(),
+                raw_source: slice(source, else_span),
+                fields: CommandFields::Else,
+            });
+            for child in &else_blk.statements {
+                collect_stmt(source, line_idx, child, indent + 1, out);
+            }
+        }
+    }
+}
+
 fn collect_expr_stmt(
     source: &str,
     line_idx: &LineIndex,
@@ -449,19 +527,35 @@ fn collect_expr_stmt(
     let span = expr.span.start..expr.span.end;
     let raw = slice(source, span.clone());
 
-    // 1. Dialogue: `"Speaker": "Text"` or `actor: "Text"` or standalone `"Narration"`
+    // 1. Dialogue: `"Speaker": "Text"` or standalone `"Narration"`
     if let ExprKind::Binary {
         left,
         op: BinaryOp::Colon,
         right,
     } = &expr.kind
     {
-        let speaker = expr_as_string(left).unwrap_or_else(|| slice(source, left.span.start..left.span.end));
-        let text = expr_as_string(right).unwrap_or_else(|| slice(source, right.span.start..right.span.end));
+        let left_str = expr_as_string(left);
+        let right_str = expr_as_string(right);
+        let speaker = left_str
+            .clone()
+            .unwrap_or_else(|| slice(source, left.span.start..left.span.end));
+        let text = right_str
+            .clone()
+            .unwrap_or_else(|| slice(source, right.span.start..right.span.end));
         let summary = if speaker.is_empty() {
             text.clone()
         } else {
             format!("{speaker}: {text}")
+        };
+        // Only expose structured Dialogue fields when both sides are plain string literals
+        // so identifier speakers or expression values are never silently quoted.
+        let fields = if let (Some(s), Some(t)) = (left_str, right_str) {
+            CommandFields::Dialogue {
+                speaker: s,
+                text: t,
+            }
+        } else {
+            CommandFields::Raw { code: raw.clone() }
         };
         out.push(CommandItem {
             id: 0,
@@ -471,7 +565,7 @@ fn collect_expr_stmt(
             line: line_idx.line_at(expr.span.start),
             summary,
             raw_source: raw,
-            fields: CommandFields::Dialogue { speaker, text },
+            fields,
         });
         return;
     }
@@ -561,7 +655,7 @@ fn collect_expr_stmt(
         return;
     }
 
-    // 3. Fluent call chains (`bg(...).time(...)`, `char(...).pose(...)`, `bgm(...)`, `delay().time(...)`, `story.goto(...)`)
+    // 3. Fluent call chains (`bg(...).time(...)`, `char(...).pose(...)`, `bgm(...)`, `audio.stop(...)`, `delay().time(...)`, `story.goto(...)`)
     let chain = flatten_call_chain(expr);
     if let Some((root_name, root_args)) = chain.first() {
         match root_name.as_str() {
@@ -574,7 +668,9 @@ fn collect_expr_stmt(
                     .get(1)
                     .and_then(|a| expr_as_string(&a.value))
                     .unwrap_or_default();
-                let summary = if speaker.is_empty() {
+                let summary = if speaker.is_empty() && text.is_empty() {
+                    raw.lines().next().unwrap_or("").trim().to_string()
+                } else if speaker.is_empty() {
                     text.clone()
                 } else {
                     format!("{speaker}: {text}")
@@ -586,22 +682,32 @@ fn collect_expr_stmt(
                     span,
                     line: line_idx.line_at(expr.span.start),
                     summary,
-                    raw_source: raw,
-                    fields: CommandFields::Dialogue { speaker, text },
+                    raw_source: raw.clone(),
+                    // Preserve original function-call syntax (`say(...)` / `presentDialogue(...)`) losslessly.
+                    fields: CommandFields::Raw { code: raw },
                 });
                 return;
             }
             "bg" => {
-                let asset = root_args
-                    .first()
-                    .and_then(|a| expr_as_string(&a.value))
-                    .unwrap_or_default();
+                let asset_opt = (root_args.len() == 1)
+                    .then(|| root_args.first().and_then(|a| expr_as_string(&a.value)))
+                    .flatten();
+                let asset = asset_opt.clone().unwrap_or_else(|| {
+                    root_args
+                        .first()
+                        .map(|a| slice(source, a.value.span.start..a.value.span.end))
+                        .unwrap_or_default()
+                });
                 let transition = find_chain_arg_text(source, &chain, "transition");
                 let duration = find_chain_arg_text(source, &chain, "time");
-                let has_advanced_chain = chain
-                    .iter()
-                    .skip(1)
-                    .any(|(m, _)| m != "transition" && m != "time");
+                let awaited = has_zero_arg_chain(&chain, "await");
+                let has_advanced_chain = asset_opt.is_none()
+                    || chain.iter().skip(1).any(|(m, args)| {
+                        !matches!(
+                            (m.as_str(), args.len()),
+                            ("transition", 1) | ("time", 1) | ("await", 0)
+                        )
+                    });
                 let mut summary = format!("back {asset}");
                 if !transition.is_empty() {
                     summary.push_str(&format!(" ({transition})"));
@@ -624,6 +730,7 @@ fn collect_expr_stmt(
                             asset,
                             transition,
                             duration,
+                            awaited,
                         }
                     },
                 });
@@ -656,24 +763,52 @@ fn collect_expr_stmt(
                 return;
             }
             "char" | "scene.hideCharacters" => {
-                let name = root_args
-                    .first()
-                    .and_then(|a| expr_as_string(&a.value))
-                    .unwrap_or_else(|| {
-                        if root_name == "scene.hideCharacters" {
-                            "ALL (hide)".to_string()
-                        } else {
-                            String::new()
-                        }
-                    });
+                let name_opt = (root_name == "char" && root_args.len() == 1)
+                    .then(|| root_args.first().and_then(|a| expr_as_string(&a.value)))
+                    .flatten();
+                let name = name_opt.clone().unwrap_or_else(|| {
+                    if root_name == "scene.hideCharacters" {
+                        "ALL (hide)".to_string()
+                    } else {
+                        root_args
+                            .first()
+                            .map(|a| slice(source, a.value.span.start..a.value.span.end))
+                            .unwrap_or_default()
+                    }
+                });
                 let pose = find_chain_arg_string(&chain, "pose");
                 let slot = find_chain_arg_text(source, &chain, "at");
                 let duration = find_chain_arg_text(source, &chain, "time");
+                let has_show = has_zero_arg_chain(&chain, "show");
+                let has_hide = has_zero_arg_chain(&chain, "hide");
+                let awaited = has_zero_arg_chain(&chain, "await");
+                let visibility = if has_show && !has_hide {
+                    "show".to_string()
+                } else if has_hide && !has_show {
+                    "hide".to_string()
+                } else {
+                    String::new()
+                };
+                let pose_is_literal = chain
+                    .iter()
+                    .skip(1)
+                    .filter(|(m, _)| m == "pose")
+                    .all(|(_, args)| args.len() == 1 && expr_as_string(&args[0].value).is_some());
                 let has_advanced_chain = root_name == "scene.hideCharacters"
-                    || chain
-                        .iter()
-                        .skip(1)
-                        .any(|(m, _)| m != "pose" && m != "at" && m != "time");
+                    || name_opt.is_none()
+                    || (has_show && has_hide)
+                    || !pose_is_literal
+                    || chain.iter().skip(1).any(|(m, args)| {
+                        !matches!(
+                            (m.as_str(), args.len()),
+                            ("pose", 1)
+                                | ("at", 1)
+                                | ("time", 1)
+                                | ("show", 0)
+                                | ("hide", 0)
+                                | ("await", 0)
+                        )
+                    });
                 let mut summary = if root_name == "scene.hideCharacters" {
                     "hideChars".to_string()
                 } else {
@@ -681,6 +816,9 @@ fn collect_expr_stmt(
                 };
                 if !pose.is_empty() {
                     summary.push_str(&format!(".{pose}"));
+                }
+                if !visibility.is_empty() {
+                    summary.push_str(&format!(" {visibility}"));
                 }
                 if !slot.is_empty() {
                     summary.push_str(&format!(" at:{slot}"));
@@ -703,25 +841,49 @@ fn collect_expr_stmt(
                             name,
                             pose,
                             slot,
+                            visibility,
                             duration,
+                            awaited,
                         }
                     },
                 });
                 return;
             }
-            "bgm" | "sfx" | "voice" | "audio.stop" => {
-                let track = root_args
-                    .first()
-                    .and_then(|a| expr_as_string(&a.value))
-                    .or_else(|| {
-                        root_args
-                            .first()
-                            .map(|a| slice(source, a.value.span.start..a.value.span.end))
-                    })
-                    .unwrap_or_default();
+            "bgm" | "sfx" | "voice" => {
+                let track_opt = (root_args.len() == 1)
+                    .then(|| root_args.first().and_then(|a| expr_as_string(&a.value)))
+                    .flatten();
+                let track = track_opt.clone().unwrap_or_else(|| {
+                    root_args
+                        .first()
+                        .map(|a| slice(source, a.value.span.start..a.value.span.end))
+                        .unwrap_or_default()
+                });
+                let channel = find_chain_arg_string(&chain, "channel");
+                let channel_is_literal = chain
+                    .iter()
+                    .skip(1)
+                    .filter(|(m, _)| m == "channel")
+                    .all(|(_, args)| args.len() == 1 && expr_as_string(&args[0].value).is_some());
+                let volume = find_chain_arg_text(source, &chain, "volume");
                 let duration = find_chain_arg_text(source, &chain, "time");
-                let has_advanced_chain = chain.iter().skip(1).any(|(m, _)| m != "time");
+                let awaited = has_zero_arg_chain(&chain, "await");
+                let is_voice = root_name == "voice";
+                let has_advanced_chain = track_opt.is_none()
+                    || !channel_is_literal
+                    || chain.iter().skip(1).any(|(m, args)| {
+                        !matches!(
+                            (m.as_str(), args.len()),
+                            ("channel", 1) | ("volume", 1) | ("await", 0)
+                        ) && !(m == "time" && args.len() == 1 && !is_voice)
+                    });
                 let mut summary = format!("{root_name} {track}");
+                if !channel.is_empty() {
+                    summary.push_str(&format!(" ch:{channel}"));
+                }
+                if !volume.is_empty() {
+                    summary.push_str(&format!(" vol:{volume}"));
+                }
                 if !duration.is_empty() {
                     summary.push_str(&format!(" time:{duration}"));
                 }
@@ -739,36 +901,131 @@ fn collect_expr_stmt(
                         CommandFields::Audio {
                             kind: root_name.clone(),
                             track,
+                            channel,
+                            volume,
                             duration,
+                            awaited,
                         }
                     },
                 });
                 return;
             }
+            "audio.stop" => {
+                let target = (root_args.len() == 1)
+                    .then(|| root_args.first().and_then(|a| parse_audio_stop_target(&a.value)))
+                    .flatten();
+                let duration = find_chain_arg_text(source, &chain, "time");
+                let awaited = has_zero_arg_chain(&chain, "await");
+                let has_advanced_chain = target.is_none()
+                    || chain.iter().skip(1).any(|(m, args)| {
+                        !matches!((m.as_str(), args.len()), ("time", 1) | ("await", 0))
+                    });
+                let target_summary = match &target {
+                    Some((true, _)) => "bgm".to_string(),
+                    Some((false, ch)) => format!("channel \"{ch}\""),
+                    None => root_args
+                        .first()
+                        .map(|a| slice(source, a.value.span.start..a.value.span.end))
+                        .unwrap_or_default(),
+                };
+                let mut summary = format!("stop {target_summary}");
+                if !duration.is_empty() {
+                    summary.push_str(&format!(" time:{duration}"));
+                }
+                if awaited {
+                    summary.push_str(" await");
+                }
+                out.push(CommandItem {
+                    id: 0,
+                    indent,
+                    kind: CommandKind::Audio,
+                    span,
+                    line: line_idx.line_at(expr.span.start),
+                    summary,
+                    raw_source: raw.clone(),
+                    fields: if has_advanced_chain {
+                        CommandFields::Raw { code: raw }
+                    } else {
+                        let (is_bgm, channel) = target.unwrap();
+                        CommandFields::AudioStop {
+                            is_bgm,
+                            channel,
+                            duration,
+                            awaited,
+                        }
+                    },
+                });
+                return;
+            }
+            name if name.starts_with("audio.") => {
+                let first_line = raw.lines().next().unwrap_or("").trim().to_string();
+                out.push(CommandItem {
+                    id: 0,
+                    indent,
+                    kind: CommandKind::Audio,
+                    span,
+                    line: line_idx.line_at(expr.span.start),
+                    summary: first_line,
+                    raw_source: raw.clone(),
+                    fields: CommandFields::Raw { code: raw },
+                });
+                return;
+            }
             "delay" => {
                 let duration = find_chain_arg_text(source, &chain, "time");
+                let unscaled = has_zero_arg_chain(&chain, "unscaled");
+                let interruptible = has_zero_arg_chain(&chain, "interruptible");
+                let awaited = has_zero_arg_chain(&chain, "await");
+                let has_advanced_chain = !root_args.is_empty()
+                    || chain.iter().skip(1).any(|(m, args)| {
+                        !matches!(
+                            (m.as_str(), args.len()),
+                            ("time", 1) | ("unscaled", 0) | ("interruptible", 0) | ("await", 0)
+                        )
+                    });
+                let mut summary = format!(
+                    "wait {}",
+                    if duration.is_empty() { "0s" } else { &duration }
+                );
+                if interruptible {
+                    summary.push_str(" (interruptible)");
+                }
                 out.push(CommandItem {
                     id: 0,
                     indent,
                     kind: CommandKind::Wait,
                     span,
                     line: line_idx.line_at(expr.span.start),
-                    summary: format!("wait {}", if duration.is_empty() { "0s" } else { &duration }),
-                    raw_source: raw,
-                    fields: CommandFields::Wait { duration },
+                    summary,
+                    raw_source: raw.clone(),
+                    fields: if has_advanced_chain {
+                        CommandFields::Raw { code: raw }
+                    } else {
+                        CommandFields::Wait {
+                            duration,
+                            unscaled,
+                            interruptible,
+                            awaited,
+                        }
+                    },
                 });
                 return;
             }
             "story.goto" | "story.call" => {
                 let is_call = root_name == "story.call";
-                let target = root_args
-                    .first()
-                    .and_then(|a| expr_as_string(&a.value))
-                    .unwrap_or_default();
+                let target_opt = root_args.first().and_then(|a| expr_as_string(&a.value));
+                let target = target_opt.clone().unwrap_or_else(|| {
+                    root_args
+                        .first()
+                        .map(|a| slice(source, a.value.span.start..a.value.span.end))
+                        .unwrap_or_default()
+                });
                 let reset = root_args
                     .get(1)
                     .map(|a| slice(source, a.value.span.start..a.value.span.end))
                     .unwrap_or_default();
+                let has_advanced_chain =
+                    chain.len() > 1 || root_args.len() > 2 || target_opt.is_none();
                 let verb = if is_call { "call" } else { "goto" };
                 out.push(CommandItem {
                     id: 0,
@@ -777,11 +1034,15 @@ fn collect_expr_stmt(
                     span,
                     line: line_idx.line_at(expr.span.start),
                     summary: format!("{verb} {target}"),
-                    raw_source: raw,
-                    fields: CommandFields::Navigate {
-                        is_call,
-                        target,
-                        reset,
+                    raw_source: raw.clone(),
+                    fields: if has_advanced_chain {
+                        CommandFields::Raw { code: raw }
+                    } else {
+                        CommandFields::Navigate {
+                            is_call,
+                            target,
+                            reset,
+                        }
                     },
                 });
                 return;
@@ -862,6 +1123,7 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             asset,
             transition,
             duration,
+            awaited,
         } => {
             let mut s = format!("bg(\"{}\")", escape_hks_string(asset.trim()));
             if !transition.trim().is_empty() {
@@ -870,13 +1132,18 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             if !duration.trim().is_empty() {
                 s.push_str(&format!(".time({})", duration.trim()));
             }
+            if *awaited {
+                s.push_str(".await()");
+            }
             s
         }
         CommandFields::Character {
             name,
             pose,
             slot,
+            visibility,
             duration,
+            awaited,
         } => {
             let mut s = format!("char(\"{}\")", escape_hks_string(name.trim()));
             if !pose.trim().is_empty() {
@@ -885,36 +1152,72 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             if !slot.trim().is_empty() {
                 s.push_str(&format!(".at({})", slot.trim()));
             }
+            match visibility.trim() {
+                "show" => s.push_str(".show()"),
+                "hide" => s.push_str(".hide()"),
+                _ => {}
+            }
             if !duration.trim().is_empty() {
                 s.push_str(&format!(".time({})", duration.trim()));
+            }
+            if *awaited {
+                s.push_str(".await()");
             }
             s
         }
         CommandFields::Audio {
             kind,
             track,
+            channel,
+            volume,
             duration,
+            awaited,
         } => {
             let fn_name = match kind.trim() {
                 "sfx" => "sfx",
                 "voice" => "voice",
-                "audio.stop" => "audio.stop",
                 _ => "bgm",
             };
-            let mut s = if fn_name == "audio.stop" && track.trim().starts_with('.') {
-                format!("audio.stop({})", track.trim())
+            let mut s = format!("{fn_name}(\"{}\")", escape_hks_string(track.trim()));
+            if !channel.trim().is_empty() {
+                s.push_str(&format!(
+                    ".channel(\"{}\")",
+                    escape_hks_string(channel.trim())
+                ));
+            }
+            if !volume.trim().is_empty() {
+                s.push_str(&format!(".volume({})", volume.trim()));
+            }
+            if fn_name != "voice" && !duration.trim().is_empty() {
+                s.push_str(&format!(".time({})", duration.trim()));
+            }
+            if *awaited {
+                s.push_str(".await()");
+            }
+            s
+        }
+        CommandFields::AudioStop {
+            is_bgm,
+            channel,
+            duration,
+            awaited,
+        } => {
+            let mut s = if *is_bgm {
+                "audio.stop(.bgm)".to_string()
             } else {
-                format!("{fn_name}(\"{}\")", escape_hks_string(track.trim()))
+                format!("audio.stop(.named(\"{}\"))", escape_hks_string(channel.trim()))
             };
             if !duration.trim().is_empty() {
                 s.push_str(&format!(".time({})", duration.trim()));
+            }
+            if *awaited {
+                s.push_str(".await()");
             }
             s
         }
         CommandFields::Choice { prompt } => {
             let old = &source[item.span.clone()];
-            let body = old
-                .find('{')
+            let body = find_top_level_open_brace(old)
                 .map(|pos| &old[pos..])
                 .unwrap_or("{}");
             if prompt.trim().is_empty() {
@@ -940,13 +1243,39 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             }
             s
         }
-        CommandFields::Wait { duration } => {
-            let dur = if duration.trim().is_empty() {
-                "500ms"
+        CommandFields::If { condition, .. } => {
+            let old = &source[item.span.clone()];
+            let body = find_top_level_open_brace(old)
+                .map(|pos| &old[pos..])
+                .unwrap_or("{}");
+            let cond = if condition.trim().is_empty() {
+                "true"
             } else {
-                duration.trim()
+                condition.trim()
             };
-            format!("delay().time({dur}).await()")
+            format!("if {cond} {body}")
+        }
+        CommandFields::Else => source[item.span.clone()].to_string(),
+        CommandFields::Wait {
+            duration,
+            unscaled,
+            interruptible,
+            awaited,
+        } => {
+            let mut s = "delay()".to_string();
+            if *unscaled {
+                s.push_str(".unscaled()");
+            }
+            if *interruptible {
+                s.push_str(".interruptible()");
+            }
+            if !duration.trim().is_empty() {
+                s.push_str(&format!(".time({})", duration.trim()));
+            }
+            if *awaited {
+                s.push_str(".await()");
+            }
+            s
         }
         CommandFields::Navigate {
             is_call,
@@ -971,6 +1300,9 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
         } => {
             let kw = if *mutable { "var" } else { "let" };
             format!("{kw} {} = {}", name.trim(), expr.trim())
+        }
+        CommandFields::Assign { target, expr } => {
+            format!("{} = {}", target.trim(), expr.trim())
         }
         CommandFields::Raw { code } => code.clone(),
     };
@@ -1056,6 +1388,37 @@ pub fn insert_option_into_choice(
     }
 }
 
+/// Inserts an `else { ... }` branch right after the `then` block of an `if` / `else if` command
+/// (if it does not already have an `else` clause).
+pub fn insert_else_into_if(source: &str, item: &CommandItem) -> Option<String> {
+    if !matches!(item.fields, CommandFields::If { has_else: false, .. }) {
+        return None;
+    }
+    if item.span.start > item.span.end || item.span.end > source.len() {
+        return None;
+    }
+    let slice_text = &source[item.span.clone()];
+    let open_rel = find_top_level_open_brace(slice_text)?;
+    let close_rel = find_matching_brace(slice_text, open_rel)?;
+    let after_then = item.span.start + close_rel + 1;
+    if source[after_then..item.span.end]
+        .trim_start()
+        .starts_with("else")
+    {
+        return None;
+    }
+    let outer_indent = "    ".repeat(item.indent);
+    let inner_indent = "    ".repeat(item.indent + 1);
+    let else_snippet = format!(
+        " else {{\n{inner_indent}\"Narrator\": \"Else branch.\"\n{outer_indent}}}"
+    );
+    let mut out = String::with_capacity(source.len() + else_snippet.len());
+    out.push_str(&source[..after_then]);
+    out.push_str(&else_snippet);
+    out.push_str(&source[after_then..]);
+    Some(out)
+}
+
 /// Inserts a new command preset inside the `{ ... }` body of a block command (such as `ChoiceOption`).
 pub fn insert_command_into_block(
     source: &str,
@@ -1074,7 +1437,7 @@ fn insert_snippet_into_block(
         return None;
     }
     let slice_text = &source[item.span.clone()];
-    let open_rel = slice_text.find('{')?;
+    let open_rel = find_top_level_open_brace(slice_text)?;
     let close_rel = find_matching_brace(slice_text, open_rel)?;
     let close_abs = item.span.start + close_rel;
     let insert_pos = source[..close_abs]
@@ -1306,9 +1669,86 @@ fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
 }
 
 fn extract_balanced_brace_slice(s: &str) -> Option<&str> {
-    let open = s.find('{')?;
+    let open = find_top_level_open_brace(s)?;
     let close = find_matching_brace(s, open)?;
     Some(&s[open..=close])
+}
+
+/// Finds the first `{` at top level (outside string literals, parentheses, and `.{ ... }` struct literals).
+fn find_top_level_open_brace(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut paren_depth = 0usize;
+    let mut struct_depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'.' if bytes.get(i + 1) == Some(&b'{') => {
+                struct_depth += 1;
+                i += 1;
+            }
+            b'{' => {
+                if paren_depth == 0 && struct_depth == 0 {
+                    return Some(i);
+                }
+                if struct_depth > 0 {
+                    struct_depth += 1;
+                }
+            }
+            b'}' => {
+                struct_depth = struct_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses an `AudioStopTarget` argument: `.bgm` -> `Some((true, ""))`,
+/// `.named("ch")` -> `Some((false, "ch"))`.
+fn parse_audio_stop_target(expr: &Expr) -> Option<(bool, String)> {
+    match &expr.kind {
+        ExprKind::Symbol(sym) if sym == "bgm" => Some((true, String::new())),
+        ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block: None,
+            ..
+        } if matches!(&callee.kind, ExprKind::Symbol(sym) if sym == "named")
+            && arguments.len() == 1 =>
+        {
+            let ch = expr_as_string(&arguments[0].value)?;
+            Some((false, ch))
+        }
+        _ => None,
+    }
+}
+
+fn has_zero_arg_chain(
+    chain: &[(String, &[hiraku_script::ast::Argument])],
+    method: &str,
+) -> bool {
+    chain
+        .iter()
+        .skip(1)
+        .any(|(m, args)| m == method && args.is_empty())
 }
 
 fn flatten_call_chain<'a>(expr: &'a Expr) -> Vec<(String, &'a [hiraku_script::ast::Argument])> {
@@ -1485,5 +1925,241 @@ choice {
             .filter(|i| i.kind == CommandKind::ChoiceOption)
             .count();
         assert_eq!(option_count, 2);
+    }
+
+    #[test]
+    fn parses_structured_if_else_if_else_and_edits_losslessly() {
+        let src = r#"if a > 1 {
+    "A": "Branch 1"
+} else {
+    if b == 2 {
+        "B": "Branch 2"
+    } else {
+        "C": "Fallback"
+    }
+}
+"#;
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none(), "unexpected parse error: {err:?}");
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0].summary, "if a > 1");
+        assert_eq!(items[0].indent, 0);
+        assert_eq!(
+            items[0].fields,
+            CommandFields::If {
+                condition: "a > 1".into(),
+                is_else_if: false,
+                has_else: true,
+            }
+        );
+        assert_eq!(items[1].indent, 1);
+        assert_eq!(items[2].summary, "else if b == 2");
+        assert_eq!(items[2].indent, 0);
+        assert_eq!(
+            items[2].fields,
+            CommandFields::If {
+                condition: "b == 2".into(),
+                is_else_if: true,
+                has_else: true,
+            }
+        );
+        assert_eq!(items[3].indent, 1);
+        assert_eq!(items[4].summary, "else");
+        assert_eq!(items[4].indent, 0);
+        assert_eq!(items[4].fields, CommandFields::Else);
+        assert_eq!(items[5].indent, 1);
+
+        // Lossless condition edit preserves `then` and `else { if ... }` bodies.
+        let edited = apply_command_edit(
+            src,
+            &items[0],
+            &CommandFields::If {
+                condition: "score >= 10".into(),
+                is_else_if: false,
+                has_else: true,
+            },
+        )
+        .unwrap();
+        assert!(edited.starts_with("if score >= 10 {"));
+        assert!(edited.contains("if b == 2"));
+        assert!(edited.contains("\"C\": \"Fallback\""));
+
+        // `insert_else_into_if` appends an else block when absent.
+        let simple = "if flag {\n    \"A\": \"Hi\"\n}\n";
+        let (s_items, s_err) = parse_command_list(simple);
+        assert!(s_err.is_none());
+        let with_else = insert_else_into_if(simple, &s_items[0]).unwrap();
+        let (w_items, w_err) = parse_command_list(&with_else);
+        assert!(w_err.is_none(), "with_else error: {w_err:?}");
+        assert!(w_items.iter().any(|i| i.fields == CommandFields::Else));
+    }
+
+    #[test]
+    fn parses_and_edits_audio_stop_audio_wait_assign_and_character_losslessly() {
+        let src = r#"audio.stop(.bgm)
+audio.stop(.named("lse1")).time(1000ms)
+bgm("bgm/007/001").volume(0.8).time(500ms)
+voice("voice/01").volume(0.9)
+delay().unscaled().interruptible().time(2000ms).await()
+g_flag = true
+char("Hero").pose("neutral").show().time(300ms)
+bgm("theme").looped()
+"#;
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none(), "unexpected parse error: {err:?}");
+        assert_eq!(items.len(), 8);
+
+        // 0: audio.stop(.bgm) -> switch to named channel + add fade time + await
+        assert_eq!(
+            items[0].fields,
+            CommandFields::AudioStop {
+                is_bgm: true,
+                channel: String::new(),
+                duration: String::new(),
+                awaited: false,
+            }
+        );
+        let edited_stop = apply_command_edit(
+            src,
+            &items[0],
+            &CommandFields::AudioStop {
+                is_bgm: false,
+                channel: "se1".into(),
+                duration: "500ms".into(),
+                awaited: true,
+            },
+        )
+        .unwrap();
+        assert!(edited_stop.starts_with("audio.stop(.named(\"se1\")).time(500ms).await()\n"));
+
+        // 1: audio.stop(.named("lse1")).time(1000ms) -> edit channel name cleanly
+        assert_eq!(
+            items[1].fields,
+            CommandFields::AudioStop {
+                is_bgm: false,
+                channel: "lse1".into(),
+                duration: "1000ms".into(),
+                awaited: false,
+            }
+        );
+        let edited_named = apply_command_edit(
+            src,
+            &items[1],
+            &CommandFields::AudioStop {
+                is_bgm: false,
+                channel: "lse2".into(),
+                duration: "250ms".into(),
+                awaited: false,
+            },
+        )
+        .unwrap();
+        assert!(edited_named.contains("audio.stop(.named(\"lse2\")).time(250ms)\n"));
+
+        // 2: bgm with .volume and .time
+        assert_eq!(
+            items[2].fields,
+            CommandFields::Audio {
+                kind: "bgm".into(),
+                track: "bgm/007/001".into(),
+                channel: String::new(),
+                volume: "0.8".into(),
+                duration: "500ms".into(),
+                awaited: false,
+            }
+        );
+
+        // 3: voice with .volume (must never emit `.time(...)`)
+        assert_eq!(
+            items[3].fields,
+            CommandFields::Audio {
+                kind: "voice".into(),
+                track: "voice/01".into(),
+                channel: String::new(),
+                volume: "0.9".into(),
+                duration: String::new(),
+                awaited: false,
+            }
+        );
+
+        // 4: delay().unscaled().interruptible().time(2000ms).await() preserves modifiers
+        assert_eq!(
+            items[4].fields,
+            CommandFields::Wait {
+                duration: "2000ms".into(),
+                unscaled: true,
+                interruptible: true,
+                awaited: true,
+            }
+        );
+        let edited_wait = apply_command_edit(
+            src,
+            &items[4],
+            &CommandFields::Wait {
+                duration: "1500ms".into(),
+                unscaled: true,
+                interruptible: true,
+                awaited: true,
+            },
+        )
+        .unwrap();
+        assert!(edited_wait.contains("delay().unscaled().interruptible().time(1500ms).await()\n"));
+
+        // 5: Assign stays assignment (NEVER turns into `var g_flag = ...`)
+        assert_eq!(
+            items[5].fields,
+            CommandFields::Assign {
+                target: "g_flag".into(),
+                expr: "true".into(),
+            }
+        );
+        let edited_assign = apply_command_edit(
+            src,
+            &items[5],
+            &CommandFields::Assign {
+                target: "g_flag".into(),
+                expr: "false".into(),
+            },
+        )
+        .unwrap();
+        assert!(edited_assign.contains("\ng_flag = false\n"));
+        assert!(!edited_assign.contains("var g_flag"));
+
+        // 6: Character with .show() stays structured
+        assert_eq!(
+            items[6].fields,
+            CommandFields::Character {
+                name: "Hero".into(),
+                pose: "neutral".into(),
+                slot: String::new(),
+                visibility: "show".into(),
+                duration: "300ms".into(),
+                awaited: false,
+            }
+        );
+
+        // 7: Unsupported modifier (.looped()) falls back safely to Raw
+        assert_eq!(
+            items[7].fields,
+            CommandFields::Raw {
+                code: "bgm(\"theme\").looped()".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn choice_and_if_with_braces_in_header_preserve_body() {
+        let src = "choice(\"Pick {A}\") {\n    option(\"A\") {\n        \"N\": \"ok\"\n    }\n}\n";
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none());
+        let edited = apply_command_edit(
+            src,
+            &items[0],
+            &CommandFields::Choice {
+                prompt: "Pick {B}".into(),
+            },
+        )
+        .unwrap();
+        assert!(edited.starts_with("choice(\"Pick {B}\") {\n"));
+        assert!(edited.contains("option(\"A\")"));
     }
 }

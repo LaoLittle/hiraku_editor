@@ -231,6 +231,8 @@ pub fn command_list_panel_scene() -> impl Scene {
                     --
                     @preset_button(Icon::GitBranch, "Insert Choice", NewCommandPreset::Choice)
                     --
+                    @preset_button(Icon::GitFork, "Insert If Branch", NewCommandPreset::If)
+                    --
                     @preset_button(Icon::Clock, "Insert Wait", NewCommandPreset::Wait)
                     --
                     @preset_button(Icon::ArrowRight, "Insert Goto", NewCommandPreset::Navigate)
@@ -673,7 +675,7 @@ fn cull_offscreen_command_rows(
 }
 
 fn rebuild_command_list_on_change(
-    project: Res<EditorProject>,
+    mut project: ResMut<EditorProject>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     mut sync: ResMut<CommandListSyncState>,
     q_tabs: Query<Entity, With<ScriptTabBarContainer>>,
@@ -705,13 +707,35 @@ fn rebuild_command_list_on_change(
         None
     };
 
-    // Reset scroll position when switching tabs and clamp strictly to valid content bounds.
+    // Reset scroll position when switching tabs, honor block-click jump requests,
+    // and clamp strictly to valid content bounds.
+    let pending_scroll_cmd = if project.pending_scroll_to_command.is_some() {
+        project.pending_scroll_to_command.take()
+    } else {
+        None
+    };
     let tab_changed = sync.last_active_tab != project.active_tab;
     let (total_rows, pitch, extra_h) = active_list_metrics(&project);
     let (scroll_y, viewport_h) = if let Ok((computed, mut scroll_pos)) = q_scroll.single_mut() {
         let vp_h = (computed.size().y * computed.inverse_scale_factor()).max(420.0);
         let max_scroll = compute_max_scroll_y(total_rows, pitch, vp_h, extra_h);
-        if tab_changed {
+        if let Some(target_cmd_id) = pending_scroll_cmd {
+            let target_row = project
+                .active_doc()
+                .and_then(|doc| match project.script_view_mode {
+                    ScriptViewMode::Commands => doc.commands.iter().position(|c| c.id == target_cmd_id),
+                    ScriptViewMode::Code => doc
+                        .commands
+                        .iter()
+                        .find(|c| c.id == target_cmd_id)
+                        .map(|c| c.line.saturating_sub(1)),
+                })
+                .unwrap_or(0);
+            let target_y = ((target_row as f32) * pitch - vp_h * 0.25).clamp(0.0, max_scroll);
+            scroll_pos.y = target_y;
+            sync.last_cull_row_count = usize::MAX;
+            redraw.write(RequestRedraw);
+        } else if tab_changed {
             scroll_pos.y = 0.0;
         } else if scroll_pos.y > max_scroll {
             scroll_pos.y = max_scroll;

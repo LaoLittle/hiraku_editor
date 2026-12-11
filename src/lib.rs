@@ -23,52 +23,118 @@ use hiraku_engine::{
     runtime_control::RuntimeExitPolicy,
 };
 
-use crate::layout::EditorLayoutPlugin;
-use crate::model::EditorProject;
+use crate::layout::{EditorLayoutPlugin, EditorLayoutState};
+use crate::model::{EditorProject, HubConfig, ProjectStructure, scaffold_new_project};
 use crate::theme::editor_theme;
 use crate::ui::{
-    command_list::CommandListPlugin, inspector::InspectorPlugin, log_window::LogWindowPlugin,
-    node_graph::StoryGraphPlugin, toolbar::ToolbarPlugin, viewport::ViewportPlugin,
+    command_list::CommandListPlugin,
+    inspector::InspectorPlugin,
+    log_window::LogWindowPlugin,
+    node_graph::StoryGraphPlugin,
+    start_screen::{AppViewMode, HubState, StartScreenPlugin},
+    toolbar::ToolbarPlugin,
+    viewport::{ViewportPlaybackState, ViewportPlugin},
 };
 
-/// Returns the default bundled demo project path when no CLI directory is provided.
+pub const HUB_WINDOW_SIZE: (u32, u32) = (980, 640);
+pub const WORKBENCH_WINDOW_SIZE: (u32, u32) = (1540, 920);
+
+/// Returns the default bundled demo project path when available in a source checkout.
 pub fn default_demo_project_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project")
 }
 
-/// Builds the configured Bevy `App` for `hiraku_editor` pointing at `project_root`.
-pub fn build_editor_app(project_root: PathBuf) -> App {
-    build_editor_app_with_script(project_root, None)
+/// Resolves a quiet standby project directory used solely to keep `HirakuPluginGroup`'s
+/// `AssetPlugin` initialized while the Start Screen (`Hiraku Hub`) is displayed.
+fn resolve_standby_project_dir(hub_cfg: &HubConfig) -> PathBuf {
+    for entry in &hub_cfg.projects {
+        if let Some(structure) = ProjectStructure::detect(&entry.path) {
+            return structure.display_root().to_path_buf();
+        }
+    }
+    let demo = default_demo_project_dir();
+    if ProjectStructure::detect(&demo).is_some() {
+        return demo;
+    }
+    let standby_parent = crate::model::workspace::hub_config_dir();
+    let standby_dir = standby_parent.join(".standby");
+    if ProjectStructure::detect(&standby_dir).is_none() {
+        let _ = scaffold_new_project(&standby_parent, ".standby", (1920, 1080));
+    }
+    standby_dir
 }
 
-/// Builds the configured Bevy `App` for `hiraku_editor`, optionally opening `initial_script`.
+/// Builds the configured Bevy `App` for `hiraku_editor` pointing directly at `project_root`.
+pub fn build_editor_app(project_root: PathBuf) -> App {
+    build_editor_app_with_script(Some(project_root), None)
+}
+
+/// Builds the configured Bevy `App` for `hiraku_editor`.
+///
+/// - When `project_root` is `None`, launches into the Unity Hub-style **Hiraku Hub** Start Screen.
+/// - When `project_root` is `Some(dir)`, opens that project directly in the Editor Workbench
+///   and registers it in `hub.hson`.
 pub fn build_editor_app_with_script(
-    project_root: PathBuf,
+    project_root: Option<PathBuf>,
     initial_script: Option<String>,
 ) -> App {
-    let project_root = std::fs::canonicalize(&project_root).unwrap_or(project_root);
+    let mut hub_state = HubState::load();
     let load_start = std::time::Instant::now();
-    let mut project = EditorProject::load_directory(&project_root);
-    if let Some(script) = initial_script.as_deref() {
-        project.open_script(script);
-    }
-    let load_ms = load_start.elapsed().as_millis();
-    let mut launch = RuntimeLaunchConfig::directory(project_root.to_string_lossy().into_owned());
-    launch.window_title = format!("Hiraku Editor — {}", project.name);
 
+    let window_title = "Hiraku Editor".to_string();
+    let (initial_view_mode, project, initial_paused, startup_summary) =
+        if let Some(dir) = project_root {
+            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            let mut project = EditorProject::load_directory(&dir);
+            if !project.structure.workspace_session_path().is_file() {
+                project.show_line_numbers = hub_state.config.show_line_numbers;
+                project.show_call_wires = hub_state.config.show_call_wires;
+                project.expand_all_if_blocks = hub_state.config.expand_all_if_blocks;
+            }
+            if let Some(script) = initial_script.as_deref() {
+                project.open_script(script);
+            }
+            hub_state.config.register_project(&project.workspace_root);
+            let _ = hub_state.config.save();
+            let load_ms = load_start.elapsed().as_millis();
+            let summary = format!(
+                "Loaded project \"{}\" ({} scripts, {} graph nodes, {} edges) in {}ms",
+                project.name,
+                project.documents.len(),
+                project.graph.nodes.len(),
+                project.graph.edges.len(),
+                load_ms,
+            );
+            (AppViewMode::Workbench, project, false, summary)
+        } else {
+            let standby = resolve_standby_project_dir(&hub_state.config);
+            let project = EditorProject::load_directory(&standby);
+            let summary = format!(
+                "Started Hiraku Editor ({} registered projects)",
+                hub_state.config.projects.len()
+            );
+            (AppViewMode::Hub, project, true, summary)
+        };
+
+    let initial_layout = EditorLayoutState {
+        left_width: project.initial_session.left_width,
+        right_width: project.initial_session.right_width,
+        viewport_ratio: project.initial_session.viewport_ratio,
+        viewport_maximized: false,
+        active_drag: None,
+    };
+
+    let mut launch = RuntimeLaunchConfig::directory(project.root.to_string_lossy().into_owned());
+    launch.window_title = window_title.clone();
     let asset_root = launch.asset_root.clone();
-    let window_title = launch.window_title.clone();
-    let startup_summary = format!(
-        "Loaded project \"{}\" ({} scripts, {} graph nodes, {} edges) in {}ms",
-        project.name,
-        project.documents.len(),
-        project.graph.nodes.len(),
-        project.graph.edges.len(),
-        load_ms,
-    );
 
     let mut app = App::new();
     configure_runtime_app(&mut app, launch);
+
+    let initial_resolution = match initial_view_mode {
+        AppViewMode::Hub => HUB_WINDOW_SIZE,
+        AppViewMode::Workbench => WORKBENCH_WINDOW_SIZE,
+    };
 
     app.add_plugins((
         DefaultPlugins
@@ -80,7 +146,7 @@ pub fn build_editor_app_with_script(
             .set(WindowPlugin {
                 primary_window: Some(Window {
                     title: window_title,
-                    resolution: (1540, 920).into(),
+                    resolution: initial_resolution.into(),
                     present_mode: PresentMode::AutoVsync,
                     ..default()
                 }),
@@ -91,6 +157,8 @@ pub fn build_editor_app_with_script(
     .insert_resource(WinitSettings::desktop_app())
     .insert_resource(UiTheme(editor_theme()))
     .insert_resource(RuntimeExitPolicy::NotifyHost)
+    .insert_resource(initial_view_mode)
+    .insert_resource(hub_state)
     .insert_resource(project);
 
     // Embedded live Hiraku runtime rendering to `HirakuCanvas`.
@@ -101,16 +169,23 @@ pub fn build_editor_app_with_script(
     bevy::asset::embedded_asset!(&mut app, "shaders/graph_grid.wesl");
     bevy::asset::embedded_asset!(&mut app, "fonts/lucide.ttf");
 
-    // Editor workbench plugins.
+    // Editor workbench & Start Screen plugins.
     app.add_plugins((
         EditorLayoutPlugin,
+        StartScreenPlugin,
         ToolbarPlugin,
         LogWindowPlugin,
         CommandListPlugin,
         ViewportPlugin,
         StoryGraphPlugin,
         InspectorPlugin,
-    ));
+    ))
+    .insert_resource(initial_layout)
+    .insert_resource(ViewportPlaybackState {
+        paused: initial_paused,
+        focused: false,
+        hovered: false,
+    });
 
     app.add_systems(Startup, move || {
         bevy::log::info!("{startup_summary}");
@@ -123,6 +198,13 @@ pub fn run_editor(project_root: PathBuf) -> AppExit {
     build_editor_app(project_root).run()
 }
 
-pub fn run_editor_with_script(project_root: PathBuf, initial_script: Option<String>) -> AppExit {
+pub fn run_editor_hub() -> AppExit {
+    build_editor_app_with_script(None, None).run()
+}
+
+pub fn run_editor_with_script(
+    project_root: Option<PathBuf>,
+    initial_script: Option<String>,
+) -> AppExit {
     build_editor_app_with_script(project_root, initial_script).run()
 }

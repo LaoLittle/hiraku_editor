@@ -20,7 +20,6 @@ use bevy::{
     prelude::*,
     text::{EditableText, TextEditChange},
     ui_widgets::Activate,
-    window::PrimaryWindow,
 };
 use hiraku_engine::{
     input::{HirakuAction, HirakuActionInput},
@@ -32,6 +31,7 @@ use crate::layout::{EditorLayoutState, Tooltip};
 use crate::model::{EditorProject, LayoutPreset};
 use crate::theme::colors;
 use crate::ui::node_graph::{GraphCanvasView, GraphViewport};
+use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::ViewportPlaybackState;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -90,14 +90,21 @@ pub fn toolbar_scene() -> impl Scene {
         BackgroundColor({colors::TOOLBAR_BG})
         BorderColor::all(colors::PANEL_BORDER)
         Children [
-            // Left group: Project title / Open + Search
+            // Left group: Hub Home + Project title / Open + Search
             Node {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
-                column_gap: px(8),
+                column_gap: px(6),
             }
             Children [
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::House, 14.0)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Back to Projects")
+                on(on_back_to_hub_clicked)
+                --
                 @FeathersToolButton {
                     @caption: bsn_list! {
                         @{icons::button_icon(Icon::FolderOpen, 13.5)}
@@ -269,36 +276,27 @@ pub fn toolbar_scene() -> impl Scene {
     }
 }
 
+fn on_back_to_hub_clicked(
+    _: On<Activate>,
+    mut return_hub: MessageWriter<ReturnToHubRequest>,
+) {
+    return_hub.write(ReturnToHubRequest);
+}
+
 fn on_open_project_clicked(
     _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut playback: ResMut<ViewportPlaybackState>,
-    mut control: MessageWriter<RuntimeControl>,
-    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    project: Res<EditorProject>,
+    mut open_writer: MessageWriter<OpenProjectRequest>,
 ) {
     if let Some(dir) = rfd::FileDialog::new()
         .set_title("Open Hiraku Project Directory")
-        .set_directory(&project.root)
+        .set_directory(&project.workspace_root)
         .pick_folder()
     {
-        if dir.join("settings.hson").exists() {
-            let next_rev = project.revision.wrapping_add(1);
-            let next_graph_rev = project.graph_revision.wrapping_add(1);
-            *project = EditorProject::load_directory(&dir);
-            project.revision = next_rev;
-            project.graph_revision = next_graph_rev;
-            playback.paused = false;
-            control.write(RuntimeControl::SwitchProject(dir.clone()));
-            if let Ok(mut window) = windows.single_mut() {
-                window.title = format!("Hiraku Editor — {}", project.name);
-            }
-            let name = project.name.clone();
-            project.log_info(format!("Switching runtime to {name}..."));
-            project.bump_graph();
-        } else {
-            project.log_warn("Selected folder has no settings.hson");
-            project.bump();
-        }
+        open_writer.write(OpenProjectRequest {
+            dir,
+            initial_script: None,
+        });
     }
 }
 
@@ -385,11 +383,20 @@ fn on_redo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
     project.redo_active();
 }
 
-fn on_save_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+fn on_save_clicked(
+    _: On<Activate>,
+    layout: Res<EditorLayoutState>,
+    mut project: ResMut<EditorProject>,
+) {
     if let Err(err) = project.save_all_dirty() {
         project.log_error(err);
         project.bump();
     }
+    project.persist_metadata_and_session(
+        layout.left_width,
+        layout.right_width,
+        layout.viewport_ratio,
+    );
 }
 
 fn on_focus_played_clicked(
@@ -403,7 +410,8 @@ fn on_focus_played_clicked(
         return;
     };
     if let Some(script) = status.current_script.as_deref() {
-        project.graph_folder_scope = None;
+        project.graph_scope = crate::model::GraphScope::Root;
+        project.bump_graph();
         project.focus_playing(script, status.current_line);
         if let Some(node_id) = project.graph.node_for_script(script)
             && let Some(node) = project.graph.node(node_id)
@@ -433,6 +441,7 @@ fn on_layout_cycle_clicked(
 ) {
     layout.viewport_maximized = false;
     project.layout_preset = project.layout_preset.next();
+    project.session_dirty = true;
     project.bump();
 }
 
@@ -441,13 +450,18 @@ fn on_toggle_log_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
 }
 
 fn handle_editor_shortcuts(
+    view_mode: Res<AppViewMode>,
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
     editable: Query<(), With<EditableText>>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
+    layout: Res<EditorLayoutState>,
     mut project: ResMut<EditorProject>,
     mut control: MessageWriter<RuntimeControl>,
 ) {
+    if *view_mode != AppViewMode::Workbench {
+        return;
+    }
     let cmd = keys.any_pressed([
         KeyCode::SuperLeft,
         KeyCode::SuperRight,
@@ -461,6 +475,11 @@ fn handle_editor_shortcuts(
             project.log_error(err);
             project.bump();
         }
+        project.persist_metadata_and_session(
+            layout.left_width,
+            layout.right_width,
+            layout.viewport_ratio,
+        );
         return;
     }
 
@@ -480,6 +499,7 @@ fn handle_editor_shortcuts(
 
     if cmd && keys.just_pressed(KeyCode::KeyL) {
         project.show_line_numbers = !project.show_line_numbers;
+        project.session_dirty = true;
         project.bump();
         return;
     }

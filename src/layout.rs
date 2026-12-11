@@ -22,7 +22,11 @@ use bevy::{
 use crate::icons::LucideIconGlyph;
 use crate::model::{EditorProject, LayoutPreset};
 use crate::theme::colors;
-use crate::ui::{command_list, inspector, log_window, node_graph, toolbar, viewport};
+use crate::ui::{
+    command_list, inspector, log_window, node_graph,
+    start_screen::{self, AppViewMode, HubRootNode},
+    toolbar, viewport,
+};
 
 pub const EDITOR_RENDER_LAYER: usize = 31;
 
@@ -60,6 +64,9 @@ pub enum SplitHandle {
 }
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct WorkbenchRootNode;
+
+#[derive(Component, Default, Clone, Copy)]
 pub struct LeftColumnPane;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -93,10 +100,12 @@ impl Plugin for EditorLayoutPlugin {
             .add_systems(
                 Update,
                 (
+                    sync_app_view_mode_visibility,
                     attach_editor_ui_camera,
                     attach_editor_cjk_fallback_fonts,
                     handle_split_handle_drag,
                     apply_layout_dimensions,
+                    persist_editor_metadata_debounced,
                     update_hover_tooltip,
                 ),
             );
@@ -133,101 +142,116 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
         TabGroup
         ThemeBackgroundColor(tokens::WINDOW_BG)
         Children [
-            @toolbar::toolbar_scene()
+            // Hiraku Hub Start Screen (visible when AppViewMode::Hub)
+            @start_screen::start_screen_scene()
             --
-            // Main 3-column workbench area
+            // Editor 3-column Workbench (visible when AppViewMode::Workbench)
             Node {
                 width: percent(100),
-                flex_grow: 1.0,
-                flex_basis: px(0),
-                min_height: px(0),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
+                height: percent(100),
+                display: Display::None,
+                flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Stretch,
-                padding: UiRect::all(px(6)),
-                column_gap: px(0),
+                overflow: Overflow::clip(),
             }
-            BackgroundColor({colors::WORKSPACE_BG})
+            WorkbenchRootNode
             Children [
-                // Left column: Script tabs & Command List
-                Node {
-                    width: px(340),
-                    min_width: px(220),
-                    height: percent(100),
-                    min_height: px(0),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
-                }
-                LeftColumnPane
-                Children [
-                    @command_list::command_list_panel_scene()
-                ]
+                @toolbar::toolbar_scene()
                 --
-                // Left | Center vertical drag splitter
-                @vertical_splitter(SplitHandle::Left)
-                --
-                // Center column: Live Game Viewport (top) + Story Flow Graph (bottom)
+                // Main 3-column workbench area
                 Node {
+                    width: percent(100),
                     flex_grow: 1.0,
                     flex_basis: px(0),
-                    min_width: px(280),
-                    height: percent(100),
                     min_height: px(0),
                     display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
+                    flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Stretch,
+                    padding: UiRect::all(px(6)),
+                    column_gap: px(0),
                 }
-                CenterColumnPane
+                BackgroundColor({colors::WORKSPACE_BG})
                 Children [
+                    // Left column: Script tabs & Command List
                     Node {
-                        width: percent(100),
-                        height: percent(50),
-                        min_height: px(160),
+                        width: px(340),
+                        min_width: px(220),
+                        height: percent(100),
+                        min_height: px(0),
                         display: Display::Flex,
                         flex_direction: FlexDirection::Column,
                     }
-                    CenterTopViewportSlot
+                    LeftColumnPane
                     Children [
-                        @viewport::viewport_panel_scene()
+                        @command_list::command_list_panel_scene()
                     ]
                     --
-                    @horizontal_splitter(SplitHandle::CenterHorizontal)
+                    // Left | Center vertical drag splitter
+                    @vertical_splitter(SplitHandle::Left)
                     --
+                    // Center column: Live Game Viewport (top) + Story Flow Graph (bottom)
                     Node {
-                        width: percent(100),
                         flex_grow: 1.0,
                         flex_basis: px(0),
-                        min_height: px(160),
+                        min_width: px(280),
+                        height: percent(100),
+                        min_height: px(0),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::Stretch,
+                    }
+                    CenterColumnPane
+                    Children [
+                        Node {
+                            width: percent(100),
+                            height: percent(50),
+                            min_height: px(160),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                        }
+                        CenterTopViewportSlot
+                        Children [
+                            @viewport::viewport_panel_scene()
+                        ]
+                        --
+                        @horizontal_splitter(SplitHandle::CenterHorizontal)
+                        --
+                        Node {
+                            width: percent(100),
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            min_height: px(160),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                        }
+                        CenterBottomGraphSlot
+                        Children [
+                            @node_graph::node_graph_panel_scene()
+                        ]
+                    ]
+                    --
+                    // Center | Right vertical drag splitter
+                    @vertical_splitter(SplitHandle::Right)
+                    --
+                    // Right column: Context-sensitive Inspector
+                    Node {
+                        width: px(330),
+                        min_width: px(240),
+                        height: percent(100),
+                        min_height: px(0),
                         display: Display::Flex,
                         flex_direction: FlexDirection::Column,
                     }
-                    CenterBottomGraphSlot
+                    RightColumnPane
                     Children [
-                        @node_graph::node_graph_panel_scene()
+                        @inspector::inspector_panel_scene()
                     ]
                 ]
                 --
-                // Center | Right vertical drag splitter
-                @vertical_splitter(SplitHandle::Right)
-                --
-                // Right column: Context-sensitive Inspector
-                Node {
-                    width: px(330),
-                    min_width: px(240),
-                    height: percent(100),
-                    min_height: px(0),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
-                }
-                RightColumnPane
-                Children [
-                    @inspector::inspector_panel_scene()
-                ]
+                @log_window::log_window_overlay_scene()
             ]
             --
-            @log_window::log_window_overlay_scene()
-            --
-            // Global hover tooltip for icon-only controls
+            // Global hover tooltip for icon-only controls (shared across Hub & Workbench)
             Node {
                 position_type: PositionType::Absolute,
                 left: px(0),
@@ -327,6 +351,7 @@ fn handle_split_handle_drag(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut layout: ResMut<EditorLayoutState>,
+    mut project: ResMut<EditorProject>,
     mut handles: Query<(&SplitHandle, &mut BackgroundColor)>,
 ) {
     let Some(active) = layout.active_drag else {
@@ -334,6 +359,7 @@ fn handle_split_handle_drag(
     };
     if !mouse_buttons.pressed(MouseButton::Left) {
         layout.active_drag = None;
+        project.session_dirty = true;
         for (_, mut color) in &mut handles {
             color.0 = colors::SPLITTER_BG;
         }
@@ -426,6 +452,68 @@ fn apply_layout_dimensions(
         if node.display != d {
             node.display = d;
         }
+    }
+}
+
+fn sync_app_view_mode_visibility(
+    view_mode: Res<AppViewMode>,
+    mut q_hub: Query<&mut Node, (With<HubRootNode>, Without<WorkbenchRootNode>)>,
+    mut q_wb: Query<&mut Node, (With<WorkbenchRootNode>, Without<HubRootNode>)>,
+) {
+    let hub_disp = if *view_mode == AppViewMode::Hub {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    let wb_disp = if *view_mode == AppViewMode::Workbench {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if let Ok(mut node) = q_hub.single_mut()
+        && node.display != hub_disp
+    {
+        node.display = hub_disp;
+    }
+    if let Ok(mut node) = q_wb.single_mut()
+        && node.display != wb_disp
+    {
+        node.display = wb_disp;
+    }
+}
+
+/// Persists `project.hson` (dragged node graph positions & metadata) and `temp/workspace.hson`
+/// after a short idle debounce so dragging nodes never thrashes disk I/O.
+fn persist_editor_metadata_debounced(
+    time: Res<Time>,
+    view_mode: Res<AppViewMode>,
+    layout: Res<EditorLayoutState>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut project: ResMut<EditorProject>,
+    mut dirty_since: Local<Option<f32>>,
+) {
+    if *view_mode != AppViewMode::Workbench {
+        *dirty_since = None;
+        return;
+    }
+    if !project.metadata_dirty && !project.session_dirty {
+        *dirty_since = None;
+        return;
+    }
+    let now = time.elapsed_secs();
+    // Wait until any active mouse drag finishes before flushing to disk.
+    if layout.active_drag.is_some() || mouse_buttons.pressed(MouseButton::Left) {
+        *dirty_since = Some(now);
+        return;
+    }
+    let start = *dirty_since.get_or_insert(now);
+    if now - start >= 0.35 {
+        project.persist_metadata_and_session(
+            layout.left_width,
+            layout.right_width,
+            layout.viewport_ratio,
+        );
+        *dirty_since = None;
     }
 }
 

@@ -6,9 +6,11 @@ fn print_usage(bin: &str) {
     eprintln!(
         "Usage: {bin} [OPTIONS] [PROJECT_DIR]\n\
          \n\
+         Launches the Hiraku Editor Start Screen when no project directory is specified.\n\
+         \n\
          Options:\n\
-           -p, --project-dir <DIR>    Open the Hiraku project directory containing settings.hson\n\
-           -s, --open-script <PATH>   Open a specific script relative to the project directory\n\
+           -p, --project-dir <DIR>    Open a Hiraku Editor project directory containing project.hson\n\
+           -s, --open-script <PATH>   Open a specific script relative to project/\n\
            -h, --help                 Print this help message"
     );
 }
@@ -64,6 +66,15 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             ));
         }
         let abs = std::fs::canonicalize(&dir).unwrap_or(dir);
+        if hiraku_editor::model::ProjectStructure::detect(&abs).is_none() {
+            return Err((
+                1,
+                format!(
+                    "error: `{}` is not a Hiraku Editor project (expected project.hson and project/settings.hson)",
+                    abs.display()
+                ),
+            ));
+        }
         return Ok(CliArgs {
             project_dir: Some(abs),
             open_script,
@@ -86,11 +97,7 @@ fn main() -> ExitCode {
             return ExitCode::from(code as u8);
         }
     };
-    let project_dir = cli
-        .project_dir
-        .unwrap_or_else(hiraku_editor::default_demo_project_dir);
-
-    match hiraku_editor::run_editor_with_script(project_dir, cli.open_script) {
+    match hiraku_editor::run_editor_with_script(cli.project_dir, cli.open_script) {
         bevy::prelude::AppExit::Success => ExitCode::SUCCESS,
         bevy::prelude::AppExit::Error(code) => ExitCode::from(code.get()),
     }

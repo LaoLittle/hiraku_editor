@@ -24,15 +24,16 @@ use bevy::{
     ui_widgets::Activate,
     window::{RequestRedraw, SystemCursorIcon},
 };
-use hiraku_engine::runtime_control::RuntimeControlStatus;
+use hiraku_engine::runtime_control::{RuntimeControl, RuntimeControlStatus};
 
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
-    EditorProject, GraphNodeData, GraphNodeKind, StoryGraph,
-    graph::{build_folder_subgraph, display_script_name},
+    BasicBlockKind, EditorProject, GraphNodeData, GraphNodeKind, GraphScope, StoryGraph,
+    graph::{build_folder_subgraph, build_script_cfg_graph, display_script_name, nested_story_folder},
 };
 use crate::theme::{color_to_linear_vec4, colors};
+use crate::ui::viewport::ViewportPlaybackState;
 
 const MIN_ZOOM: f32 = 0.15;
 const MAX_ZOOM: f32 = 2.5;
@@ -66,6 +67,8 @@ pub struct ConnectionMaterial {
     pub dash_ratio: f32,
     #[uniform(0)]
     pub dash_offset: f32,
+    #[uniform(0)]
+    pub fade_end: f32,
 }
 
 impl Default for ConnectionMaterial {
@@ -81,6 +84,7 @@ impl Default for ConnectionMaterial {
             dash_count: 0.0,
             dash_ratio: 0.55,
             dash_offset: 0.0,
+            fade_end: 0.0,
         }
     }
 }
@@ -207,8 +211,17 @@ impl Default for MinimapMaskStrip {
 #[derive(Component, Default, Clone, Copy)]
 struct BreadcrumbHomeButton;
 
+#[derive(Component, Clone, Default)]
+struct BreadcrumbFolderButton(String);
+
 #[derive(Component, Default, Clone, Copy)]
 struct ShowCallWiresIcon;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ScriptCfgToggleIcon;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ExpandIfsToggleIcon;
 
 #[derive(Component, Clone, Default)]
 struct GraphPortalBadge {
@@ -222,6 +235,7 @@ struct GraphNodeCard {
     primary_script: Option<String>,
     member_scripts: Vec<String>,
     folder_name: Option<String>,
+    block_line_range: Option<(usize, usize)>,
     is_folder: bool,
     is_selected: bool,
     is_playing: bool,
@@ -258,14 +272,76 @@ struct GraphWireView {
     target_script: String,
     conditional: bool,
     is_call: bool,
+    fade_exit: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ContextMenuTarget {
+    #[default]
+    Canvas,
+    ScriptNode {
+        path: String,
+    },
+    FolderNode {
+        folder: String,
+    },
+}
+
+#[derive(Resource, Default)]
+struct GraphContextMenuState {
+    open: bool,
+    screen_pos: Vec2,
+    world_pos: Vec2,
+    target: ContextMenuTarget,
+    revision: u64,
+    last_built_revision: u64,
+}
+
+impl GraphContextMenuState {
+    fn open_at(&mut self, screen_pos: Vec2, world_pos: Vec2, target: ContextMenuTarget) {
+        self.open = true;
+        self.screen_pos = screen_pos;
+        self.world_pos = world_pos;
+        self.target = target;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn close(&mut self) {
+        if self.open {
+            self.open = false;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+}
+
+#[derive(Component, Default, Clone, Copy)]
+struct GraphContextMenuOverlay;
+
+#[derive(Component, Default, Clone)]
+enum GraphContextAction {
+    #[default]
+    AutoArrange,
+    NewScriptHere,
+    NewFolderHere,
+    FitGraph,
+    StepUpScope,
+    OpenScript(String),
+    InspectScriptCfg(String),
+    RunScript(String),
+    DeleteScript(String),
+    OpenFolder(String),
+    NewScriptInFolder(String),
+    DeleteFolder(String),
 }
 
 #[derive(Resource, Default)]
 struct GraphSyncState {
     last_graph_revision: u64,
     last_selected_node: Option<String>,
+    last_selected_cmd: Option<usize>,
     last_active_tab: Option<String>,
     last_runtime_script: Option<String>,
+    last_runtime_line: Option<usize>,
     last_rendered_positions: std::collections::BTreeMap<String, Vec2>,
     pending_camera_sync: u8,
     last_card_count: usize,
@@ -287,11 +363,13 @@ impl Plugin for StoryGraphPlugin {
         ))
         .init_resource::<GraphCanvasView>()
         .init_resource::<GraphSyncState>()
+        .init_resource::<GraphContextMenuState>()
         .add_systems(
             Update,
             (
                 ensure_grid_material,
                 rebuild_graph_ui_on_change,
+                rebuild_context_menu_on_change,
                 sync_graph_selection_and_playing_styles,
                 handle_graph_shortcuts,
                 handle_graph_pan_zoom_and_node_drag,
@@ -363,6 +441,26 @@ pub fn node_graph_panel_scene() -> impl Scene {
                     column_gap: px(6),
                 }
                 Children [
+                    @FeathersToolButton {
+                        @caption: bsn! {
+                            @{icons::button_icon_colored(Icon::Layers, 13.5, colors::TEXT_MUTED)}
+                            ScriptCfgToggleIcon
+                        },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Toggle Script Basic Block Graph (Level 3)")
+                    on(on_toggle_script_cfg)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! {
+                            @{icons::button_icon_colored(Icon::GitFork, 13.5, colors::TEXT_MUTED)}
+                            ExpandIfsToggleIcon
+                        },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Expand / Fold Micro If Blocks")
+                    on(on_toggle_expand_ifs)
+                    --
                     @FeathersToolButton {
                         @caption: bsn! {
                             @{icons::button_icon_colored(Icon::Cable, 13.5, colors::TEXT_MUTED)}
@@ -519,6 +617,26 @@ pub fn node_graph_panel_scene() -> impl Scene {
                     Tooltip("Fit Graph to View")
                     on(on_fit_graph)
                 ]
+                --
+                // Right-click secondary context menu overlay (canvas / script / folder actions)
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    min_width: px(190),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(px(5)),
+                    row_gap: px(2),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(7)),
+                }
+                ZIndex(80)
+                GraphContextMenuOverlay
+                BackgroundColor({Color::srgba(0.105, 0.112, 0.128, 0.98)})
+                BorderColor::all(Color::srgb(0.24, 0.26, 0.31))
+                Pickable::default()
+                on(on_context_menu_backdrop_press)
             ]
         ]
     }
@@ -549,17 +667,88 @@ fn on_auto_layout_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
 
 fn on_toggle_call_wires(_: On<Activate>, mut project: ResMut<EditorProject>) {
     project.show_call_wires = !project.show_call_wires;
+    project.session_dirty = true;
     let state = if project.show_call_wires { "shown" } else { "hidden" };
     project.log_info(format!("Graph call wires {state}"));
     project.bump_graph();
 }
 
-fn on_zoom_in(_: On<Activate>, mut view: ResMut<GraphCanvasView>) {
-    view.target_zoom = (view.target_zoom * 1.20).clamp(MIN_ZOOM, MAX_ZOOM);
+fn on_toggle_script_cfg(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut view: ResMut<GraphCanvasView>,
+) {
+    match project.graph_scope {
+        GraphScope::Script(_) => {
+            if project.step_up_graph_scope() {
+                view.target_offset = Vec2::new(24.0, 48.0);
+                view.target_zoom = 0.92;
+            }
+        }
+        GraphScope::Root | GraphScope::Folder(_) => {
+            if let Some(active) = project.active_tab.clone()
+                && !hiraku_ui::is_ui_source_path(&active)
+            {
+                project.enter_script_scope(active);
+                view.target_offset = Vec2::new(32.0, 58.0);
+                view.target_zoom = 0.96;
+            } else {
+                project.log_warn("Open a story .hks script to inspect its Basic Block CFG");
+            }
+        }
+    }
 }
 
-fn on_zoom_out(_: On<Activate>, mut view: ResMut<GraphCanvasView>) {
-    view.target_zoom = (view.target_zoom / 1.20).clamp(MIN_ZOOM, MAX_ZOOM);
+fn on_toggle_expand_ifs(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.expand_all_if_blocks = !project.expand_all_if_blocks;
+    project.session_dirty = true;
+    let state = if project.expand_all_if_blocks {
+        "expanded (all ifs)"
+    } else {
+        "compact (micro ifs folded)"
+    };
+    project.log_info(format!("Script CFG mode: {state}"));
+    project.bump_graph();
+}
+
+fn on_zoom_in(
+    _: On<Activate>,
+    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    mut view: ResMut<GraphCanvasView>,
+) {
+    let old_zoom = view.target_zoom;
+    let new_zoom = (old_zoom * 1.20).clamp(MIN_ZOOM, MAX_ZOOM);
+    zoom_around_anchor(&mut view, &q_vp, None, old_zoom, new_zoom);
+}
+
+fn on_zoom_out(
+    _: On<Activate>,
+    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    mut view: ResMut<GraphCanvasView>,
+) {
+    let old_zoom = view.target_zoom;
+    let new_zoom = (old_zoom / 1.20).clamp(MIN_ZOOM, MAX_ZOOM);
+    zoom_around_anchor(&mut view, &q_vp, None, old_zoom, new_zoom);
+}
+
+fn zoom_around_anchor(
+    view: &mut GraphCanvasView,
+    q_vp: &Query<&ComputedNode, With<GraphViewport>>,
+    anchor_override: Option<Vec2>,
+    old_zoom: f32,
+    new_zoom: f32,
+) {
+    if (new_zoom - old_zoom).abs() <= f32::EPSILON {
+        return;
+    }
+    let vp_logical = q_vp
+        .single()
+        .map(|c| c.size() * c.inverse_scale_factor())
+        .unwrap_or(Vec2::new(720.0, 340.0));
+    let anchor = anchor_override.unwrap_or(vp_logical * 0.5);
+    let world_anchor = (anchor - view.target_offset) / old_zoom.max(MIN_ZOOM);
+    view.target_zoom = new_zoom;
+    view.target_offset = anchor - world_anchor * new_zoom;
 }
 
 fn on_zoom_reset(_: On<Activate>, mut view: ResMut<GraphCanvasView>) {
@@ -597,25 +786,89 @@ fn on_fit_graph(
 
 fn on_viewport_press(
     press: On<PointerPress>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     mut view: ResMut<GraphCanvasView>,
+    mut menu: ResMut<GraphContextMenuState>,
 ) {
-    if press.button == PointerButton::Primary || press.button == PointerButton::Middle {
-        view.panning = true;
+    match press.button {
+        PointerButton::Primary | PointerButton::Middle => {
+            menu.close();
+            view.panning = true;
+        }
+        PointerButton::Secondary => {
+            view.panning = false;
+            view.dragging_node = None;
+            if let Some((local_pos, world_pos)) = cursor_graph_positions(&windows, &q_vp, &view) {
+                menu.open_at(local_pos, world_pos, ContextMenuTarget::Canvas);
+            }
+        }
     }
+}
+
+fn on_context_menu_backdrop_press(mut press: On<PointerPress>) {
+    // Prevent clicks inside the context menu container from starting canvas pan.
+    press.propagate(false);
+}
+
+fn cursor_graph_positions(
+    windows: &Query<&Window, With<bevy::window::PrimaryWindow>>,
+    q_vp: &Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
+    view: &GraphCanvasView,
+) -> Option<(Vec2, Vec2)> {
+    let window = windows.single().ok()?;
+    let cursor_logical = window.cursor_position()?;
+    let (vp_computed, vp_tf) = q_vp.single().ok()?;
+    let inv = vp_computed.inverse_scale_factor();
+    let vp_top_left = (vp_tf.to_scale_angle_translation().2 - vp_computed.size() * 0.5) * inv;
+    let local_pos = cursor_logical - vp_top_left;
+    let world_pos = (local_pos - view.offset) / view.zoom.max(MIN_ZOOM);
+    Some((local_pos, world_pos))
 }
 
 fn on_node_card_press(
     mut press: On<PointerPress>,
-    cards: Query<&GraphNodeCard>,
-    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    cards: Query<(&GraphNodeCard, &GraphNodeAnim)>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     time: Res<Time>,
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,
+    mut menu: ResMut<GraphContextMenuState>,
 ) {
+    if press.button == PointerButton::Secondary {
+        if let Ok((card, _)) = cards.get(press.event_target()) {
+            project.select_graph_node(Some(card.node_id.clone()));
+            if let Some((local_pos, world_pos)) = cursor_graph_positions(&windows, &q_vp, &view) {
+                if let Some(folder) = &card.folder_name {
+                    menu.open_at(
+                        local_pos,
+                        world_pos,
+                        ContextMenuTarget::FolderNode {
+                            folder: folder.clone(),
+                        },
+                    );
+                } else if card.block_line_range.is_none()
+                    && let Some(path) = &card.primary_script
+                {
+                    menu.open_at(
+                        local_pos,
+                        world_pos,
+                        ContextMenuTarget::ScriptNode { path: path.clone() },
+                    );
+                } else {
+                    menu.open_at(local_pos, world_pos, ContextMenuTarget::Canvas);
+                }
+            }
+            press.propagate(false);
+        }
+        return;
+    }
     if press.button != PointerButton::Primary {
         return;
     }
-    if let Ok(card) = cards.get(press.event_target()) {
+    menu.close();
+    if let Ok((card, anim)) = cards.get(press.event_target()) {
         let now = time.elapsed_secs_f64();
         let is_double_click = view
             .last_click
@@ -628,26 +881,27 @@ fn on_node_card_press(
             view.panning = false;
 
             if let Some(folder) = &card.folder_name {
-                // Double-click a Folder card to smoothly drill down into `Home > Folder`.
-                project.graph_folder_scope = Some(folder.clone());
-                project.log_info(format!("Opened folder: Home > {folder}"));
+                // Level 1 -> Level 2: drill into `Home > Folder`.
+                project.enter_folder_scope(folder.clone());
                 view.target_offset = Vec2::new(32.0, 58.0);
                 view.target_zoom = 0.96;
-                project.bump_graph();
-            } else {
-                // Double-click a Script card to smoothly center and zoom onto it.
-                if let Some(node) = project.graph.node(&card.node_id) {
-                    let vp_size = q_vp
-                        .single()
-                        .map(|c| c.size() * c.inverse_scale_factor())
-                        .unwrap_or(Vec2::new(720.0, 340.0));
-                    view.target_zoom = 1.05;
-                    let center_world = node.position + Vec2::new(118.0, 64.0);
-                    view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
-                }
+            } else if let Some((start_line, _end_line)) = card.block_line_range {
+                // Level 3: double-click a Basic Block to focus camera & jump Command List to its start.
+                let vp_size = q_vp
+                    .single()
+                    .map(|(c, _)| c.size() * c.inverse_scale_factor())
+                    .unwrap_or(Vec2::new(720.0, 340.0));
+                view.target_zoom = 1.05;
+                let center_world = anim.current + Vec2::new(118.0, 64.0);
+                view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
                 if let Some(script_path) = &card.primary_script {
-                    project.open_script(script_path);
+                    project.jump_to_script_line(script_path, start_line);
                 }
+            } else if let Some(script_path) = &card.primary_script {
+                // Level 1/2 -> Level 3: drill into Script Semantic Basic Block CFG (`Home > ... > Script`).
+                project.enter_script_scope(script_path.clone());
+                view.target_offset = Vec2::new(32.0, 58.0);
+                view.target_zoom = 0.96;
             }
             press.propagate(false);
             return;
@@ -657,7 +911,11 @@ fn on_node_card_press(
         view.dragging_node = Some(card.node_id.clone());
         view.panning = false;
         project.select_graph_node(Some(card.node_id.clone()));
-        if let Some(script_path) = &card.primary_script {
+        if let Some((start_line, _end_line)) = card.block_line_range {
+            if let Some(script_path) = &card.primary_script {
+                project.jump_to_script_line(script_path, start_line);
+            }
+        } else if let Some(script_path) = &card.primary_script {
             project.open_script(script_path);
         }
         press.propagate(false);
@@ -730,6 +988,17 @@ fn on_portal_badge_press(
     };
     press.propagate(false);
     let target_script = badge.target_script.clone();
+    // Inside Level-3 Script CFG, clicking a cross-script `goto`/`call` portal opens that target script's CFG!
+    if matches!(project.graph_scope, GraphScope::Script(_))
+        && project.documents.contains_key(&target_script)
+        && !hiraku_ui::is_ui_source_path(&target_script)
+    {
+        project.enter_script_scope(target_script);
+        view.target_offset = Vec2::new(32.0, 58.0);
+        view.target_zoom = 0.96;
+        return;
+    }
+
     let resolved_node_id = if project.graph.node(&badge.target_node_id).is_some() {
         Some(badge.target_node_id.clone())
     } else {
@@ -739,14 +1008,14 @@ fn on_portal_badge_press(
             .map(ToString::to_string)
     };
 
-    // If the target node lives at top level, ensure we exit folder scope when needed.
+    // If the target node lives at top level, ensure we exit folder/script scope when needed.
     if let Some(target_node_id) = resolved_node_id {
-        if project.graph_folder_scope.is_some()
+        if project.graph_scope != GraphScope::Root
             && active_display_graph(&project)
                 .node(&target_node_id)
                 .is_none()
         {
-            project.graph_folder_scope = None;
+            project.graph_scope = GraphScope::Root;
             project.bump_graph();
         }
         if let Some(node) = project.graph.node(&target_node_id) {
@@ -773,12 +1042,29 @@ fn on_breadcrumb_home_press(
     if press.button != PointerButton::Primary {
         return;
     }
-    project.graph_folder_scope = None;
+    project.graph_scope = GraphScope::Root;
     project.log_info("Graph scope: Home");
     view.target_offset = Vec2::new(24.0, 20.0);
     view.target_zoom = 0.92;
     project.bump_graph();
     press.propagate(false);
+}
+
+fn on_breadcrumb_folder_press(
+    mut press: On<PointerPress>,
+    q_btn: Query<&BreadcrumbFolderButton>,
+    mut project: ResMut<EditorProject>,
+    mut view: ResMut<GraphCanvasView>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(folder_btn) = q_btn.get(press.event_target()) {
+        project.enter_folder_scope(folder_btn.0.clone());
+        view.target_offset = Vec2::new(32.0, 58.0);
+        view.target_zoom = 0.96;
+        press.propagate(false);
+    }
 }
 
 fn on_minimap_frame_press(
@@ -847,36 +1133,50 @@ fn on_minimap_surface_press(
 }
 
 fn handle_graph_shortcuts(
+    view_mode: Option<Res<crate::ui::start_screen::AppViewMode>>,
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
     editable: Query<(), With<EditableText>>,
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,
+    mut menu: ResMut<GraphContextMenuState>,
 ) {
+    if view_mode.as_deref() == Some(&crate::ui::start_screen::AppViewMode::Hub) {
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) && menu.open {
+        menu.close();
+        return;
+    }
     if focus.get().is_some_and(|e| editable.contains(e)) {
         return;
     }
-    if keys.just_pressed(KeyCode::Escape) && project.graph_folder_scope.is_some() {
-        project.graph_folder_scope = None;
-        project.log_info("Graph scope: Home");
-        view.target_offset = Vec2::new(24.0, 20.0);
+    if keys.just_pressed(KeyCode::Escape) && project.step_up_graph_scope() {
+        view.target_offset = Vec2::new(24.0, 48.0);
         view.target_zoom = 0.92;
-        project.bump_graph();
     }
 }
 
 fn handle_graph_pan_zoom_and_node_drag(
+    view_mode: Option<Res<crate::ui::start_screen::AppViewMode>>,
     hover_map: Res<HoverMap>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     parents: Query<&ChildOf>,
     q_vp: Query<(Entity, &ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     mut view: ResMut<GraphCanvasView>,
     mut project: ResMut<EditorProject>,
     mut sync: ResMut<GraphSyncState>,
+    mut menu: ResMut<GraphContextMenuState>,
     mut q_cards: Query<(&GraphNodeCard, &mut Node, &mut GraphNodeAnim)>,
 ) {
+    if view_mode.as_deref() == Some(&crate::ui::start_screen::AppViewMode::Hub) {
+        motion.clear();
+        wheel.clear();
+        return;
+    }
     let mut mouse_delta = Vec2::ZERO;
     for ev in motion.read() {
         mouse_delta += ev.delta;
@@ -894,6 +1194,7 @@ fn handle_graph_pan_zoom_and_node_drag(
     // Minimap viewport frame dragging (steady world-space pan using scale locked at press).
     if view.dragging_minimap {
         if mouse_delta != Vec2::ZERO {
+            menu.close();
             let zoom = view.zoom.max(MIN_ZOOM);
             let scale = view.drag_minimap_scale.max(0.0005);
             let world_delta = mouse_delta / scale;
@@ -902,24 +1203,27 @@ fn handle_graph_pan_zoom_and_node_drag(
         }
     } else if let Some(node_id) = view.dragging_node.clone() {
         if mouse_delta != Vec2::ZERO {
+            menu.close();
             let world_delta = mouse_delta / view.zoom.max(MIN_ZOOM);
-            if let Some(node) = project.graph.node_mut(&node_id) {
-                node.position += world_delta;
-                let new_pos = node.position;
-                project.node_positions.insert(node_id.clone(), new_pos);
+            let mut updated_pos = None;
+            for (card, mut style, mut anim) in &mut q_cards {
+                if card.node_id == node_id {
+                    let new_pos = anim.current + world_delta;
+                    anim.current = new_pos;
+                    anim.target = new_pos;
+                    style.left = px(new_pos.x);
+                    style.top = px(new_pos.y);
+                    updated_pos = Some(new_pos);
+                }
+            }
+            if let Some(new_pos) = updated_pos {
+                project.set_node_position(node_id.clone(), new_pos);
                 sync.last_rendered_positions.insert(node_id.clone(), new_pos);
                 sync.pending_camera_sync = sync.pending_camera_sync.max(1);
-                for (card, mut style, mut anim) in &mut q_cards {
-                    if card.node_id == node_id {
-                        anim.current = new_pos;
-                        anim.target = new_pos;
-                        style.left = px(new_pos.x);
-                        style.top = px(new_pos.y);
-                    }
-                }
             }
         }
     } else if view.panning && mouse_delta != Vec2::ZERO {
+        menu.close();
         view.offset += mouse_delta;
         view.target_offset = view.offset;
     }
@@ -948,16 +1252,49 @@ fn handle_graph_pan_zoom_and_node_drag(
         return;
     }
 
+    menu.close();
     let old_zoom = view.target_zoom;
     let new_zoom = (old_zoom * (1.0 + scroll_y * 0.12)).clamp(MIN_ZOOM, MAX_ZOOM);
     if (new_zoom - old_zoom).abs() > f32::EPSILON {
-        let (_s, _a, center) = vp_tf.to_scale_angle_translation();
         let inv = vp_computed.inverse_scale_factor();
-        let vp_half = vp_computed.size() * inv * 0.5;
-        let _ = center;
-        let world_center = (vp_half - view.target_offset) / old_zoom;
+        let vp_logical = vp_computed.size() * inv;
+        let anchor = windows
+            .single()
+            .ok()
+            .and_then(|w| w.cursor_position())
+            .map(|cursor| {
+                let vp_top_left =
+                    (vp_tf.to_scale_angle_translation().2 - vp_computed.size() * 0.5) * inv;
+                (cursor - vp_top_left).clamp(Vec2::ZERO, vp_logical)
+            })
+            .unwrap_or(vp_logical * 0.5);
+        let world_anchor = (anchor - view.target_offset) / old_zoom.max(MIN_ZOOM);
         view.target_zoom = new_zoom;
-        view.target_offset = vp_half - world_center * new_zoom;
+        view.target_offset = anchor - world_anchor * new_zoom;
+    }
+}
+
+/// Steps coupled camera `(offset, zoom)` damping by `factor`, guaranteeing both components
+/// stay linearly coupled and snap together only when screen-space error is sub-pixel everywhere
+/// (eliminating the end-of-zoom jump when far away from the origin / entry block).
+fn step_coupled_camera_damping(view: &mut GraphCanvasView, factor: f32) -> bool {
+    let offset_err = view.offset.distance(view.target_offset);
+    let zoom_err = (view.zoom - view.target_zoom).abs();
+    let world_dist = (view.offset.length() / view.zoom.max(MIN_ZOOM))
+        .max(view.target_offset.length() / view.target_zoom.max(MIN_ZOOM))
+        .max(400.0);
+    let zoom_pixel_err = zoom_err * world_dist;
+
+    if offset_err > 0.12 || zoom_pixel_err > 0.12 {
+        view.offset = view.offset.lerp(view.target_offset, factor);
+        view.zoom += (view.target_zoom - view.zoom) * factor;
+        true
+    } else if view.offset != view.target_offset || view.zoom != view.target_zoom {
+        view.offset = view.target_offset;
+        view.zoom = view.target_zoom;
+        true
+    } else {
+        false
     }
 }
 
@@ -971,21 +1308,7 @@ fn animate_graph_camera_and_nodes(
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.05);
     let factor = 1.0 - (-16.0 * dt).exp();
-    let mut animating = false;
-
-    if view.offset.distance(view.target_offset) > 0.25 {
-        view.offset = view.offset.lerp(view.target_offset, factor);
-        animating = true;
-    } else if view.offset != view.target_offset {
-        view.offset = view.target_offset;
-    }
-
-    if (view.zoom - view.target_zoom).abs() > 0.0015 {
-        view.zoom += (view.target_zoom - view.zoom) * factor;
-        animating = true;
-    } else if view.zoom != view.target_zoom {
-        view.zoom = view.target_zoom;
-    }
+    let mut animating = step_coupled_camera_damping(&mut view, factor);
 
     for (card, mut style, mut anim) in &mut q_cards {
         if anim.current.distance(anim.target) > 0.25 {
@@ -1283,12 +1606,16 @@ fn apply_canvas_transform_and_grid(
 /// Subtle breathing border pulse on the currently executing Story Graph node
 /// and smooth wire dash animation ticking while the window is focused.
 fn animate_playing_node_pulse(
+    view_mode: Option<Res<crate::ui::start_screen::AppViewMode>>,
     time: Res<Time>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut q_cards: Query<(&GraphNodeCard, &Visibility, &mut BorderColor)>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut last_tick: Local<f32>,
 ) {
+    if view_mode.as_deref() == Some(&crate::ui::start_screen::AppViewMode::Hub) {
+        return;
+    }
     let focused = windows.single().is_ok_and(|w| w.focused);
     if !focused {
         return;
@@ -1319,17 +1646,46 @@ fn animate_playing_node_pulse(
 }
 
 fn active_display_graph(project: &EditorProject) -> StoryGraph {
-    if let Some(folder) = project.graph_folder_scope.as_deref() {
-        let docs: std::collections::BTreeMap<String, String> = project
-            .documents
-            .iter()
-            .filter(|(k, _)| crate::model::graph::nested_story_folder(k).as_deref() == Some(folder))
-            .map(|(k, v)| (k.clone(), v.source.clone()))
-            .collect();
-        build_folder_subgraph(&docs, folder, &project.startup_script)
-    } else {
-        project.graph.clone()
+    let mut graph = match &project.graph_scope {
+        GraphScope::Root => project.graph.clone(),
+        GraphScope::Folder(folder) => {
+            let docs: std::collections::BTreeMap<String, String> = project
+                .documents
+                .iter()
+                .filter(|(k, _)| nested_story_folder(k).as_deref() == Some(folder.as_str()))
+                .map(|(k, v)| (k.clone(), v.source.clone()))
+                .collect();
+            build_folder_subgraph(
+                &docs,
+                folder,
+                &project.startup_script,
+                &project.script_may_return,
+            )
+        }
+        GraphScope::Script(path) => {
+            let src = project
+                .documents
+                .get(path)
+                .map(|d| d.source.as_str())
+                .unwrap_or("");
+            build_script_cfg_graph(
+                path,
+                src,
+                project.expand_all_if_blocks,
+                &project.script_may_return,
+            )
+        }
+    };
+    if project.graph_scope != GraphScope::Root
+        && let Some(saved) = project.positions_for_scope(&project.graph_scope)
+    {
+        for node in &mut graph.nodes {
+            if let Some(&pos) = saved.get(&node.id) {
+                node.position = pos;
+            }
+        }
     }
+    graph
 }
 
 fn rebuild_graph_ui_on_change(
@@ -1341,7 +1697,30 @@ fn rebuild_graph_ui_on_change(
     q_wires: Query<Entity, With<GraphWireLayer>>,
     mut q_breadcrumbs: Query<(Entity, &mut Node), With<GraphBreadcrumbBar>>,
     q_minimap: Query<Entity, With<GraphMinimapSurface>>,
-    mut q_call_toggle_icon: Query<&mut TextColor, With<ShowCallWiresIcon>>,
+    mut q_call_toggle_icon: Query<
+        &mut TextColor,
+        (
+            With<ShowCallWiresIcon>,
+            Without<ScriptCfgToggleIcon>,
+            Without<ExpandIfsToggleIcon>,
+        ),
+    >,
+    mut q_cfg_toggle_icon: Query<
+        &mut TextColor,
+        (
+            With<ScriptCfgToggleIcon>,
+            Without<ShowCallWiresIcon>,
+            Without<ExpandIfsToggleIcon>,
+        ),
+    >,
+    mut q_ifs_toggle_icon: Query<
+        &mut TextColor,
+        (
+            With<ExpandIfsToggleIcon>,
+            Without<ShowCallWiresIcon>,
+            Without<ScriptCfgToggleIcon>,
+        ),
+    >,
     mut wire_materials: ResMut<Assets<ConnectionMaterial>>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
@@ -1358,10 +1737,15 @@ fn rebuild_graph_ui_on_change(
     let runtime_script = runtime_status
         .as_deref()
         .and_then(|s| s.current_script.clone());
+    let runtime_line = runtime_status.as_deref().and_then(|s| s.current_line);
+    let in_script_scope = matches!(project.graph_scope, GraphScope::Script(_));
+
     sync.last_graph_revision = project.graph_revision;
     sync.last_selected_node = project.selected_graph_node.clone();
+    sync.last_selected_cmd = project.selected_command;
     sync.last_active_tab = project.active_tab.clone();
     sync.last_runtime_script = runtime_script.clone();
+    sync.last_runtime_line = runtime_line;
     // Run camera/cull sync for 3 frames so it executes both after Commands flush AND after layout.
     sync.pending_camera_sync = 3;
     redraw.write(RequestRedraw);
@@ -1373,76 +1757,156 @@ fn rebuild_graph_ui_on_change(
             colors::TEXT_MUTED
         };
     }
+    if let Ok(mut icon_color) = q_cfg_toggle_icon.single_mut() {
+        icon_color.0 = if in_script_scope {
+            colors::GRAPH_NODE_SELECTED_BORDER
+        } else {
+            colors::TEXT_MUTED
+        };
+    }
+    if let Ok(mut icon_color) = q_ifs_toggle_icon.single_mut() {
+        icon_color.0 = if project.expand_all_if_blocks {
+            colors::PAUSE_AMBER
+        } else {
+            colors::TEXT_MUTED
+        };
+    }
 
     let display_graph = active_display_graph(&project);
 
-    // 0. Update floating Breadcrumbs bar (`Home > RouteA`).
+    // 0. Update floating 3-level Breadcrumbs bar (`Home > Folder > Script`).
     if let Ok((bc_entity, mut bc_node)) = q_breadcrumbs.single_mut() {
         commands.entity(bc_entity).despawn_children();
-        if let Some(folder) = project.graph_folder_scope.as_deref() {
-            bc_node.display = Display::Flex;
-            let home_btn = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::axes(px(5), px(3)),
-                        border_radius: BorderRadius::all(px(3)),
-                    }
-                    BackgroundColor({colors::GRAPH_PORT_BG})
-                    BreadcrumbHomeButton
-                    Tooltip("Back to Graph Root (Esc)")
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    on(on_breadcrumb_home_press)
-                    Children [
-                        @{icons::icon(Icon::House, 12.5, colors::TEXT_PRIMARY)}
-                    ]
-                })
-                .id();
-            let sep = commands
-                .spawn_scene(bsn! {
-                    @{icons::icon(Icon::ChevronRight, 11.5, colors::TEXT_MUTED)}
-                })
-                .id();
-            let folder_lbl = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: px(4),
-                    }
-                    Children [
-                        @{icons::icon(Icon::FolderOpen, 11.5, colors::GRAPH_NODE_SELECTED_BORDER)}
-                        --
-                        Text({folder.to_string()})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::BOLD),
-                            font_size: FontSize::Px(11.0),
+        match &project.graph_scope {
+            GraphScope::Root => {
+                bc_node.display = Display::None;
+            }
+            GraphScope::Folder(folder) => {
+                bc_node.display = Display::Flex;
+                let home_btn = spawn_breadcrumb_home(&mut commands);
+                let sep = spawn_breadcrumb_sep(&mut commands);
+                let folder_lbl = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(4),
                         }
-                        TextColor({colors::GRAPH_NODE_SELECTED_BORDER})
-                    ]
-                })
-                .id();
-            commands
-                .entity(bc_entity)
-                .add_children(&[home_btn, sep, folder_lbl]);
-        } else {
-            bc_node.display = Display::None;
+                        Children [
+                            @{icons::icon(Icon::FolderOpen, 11.5, colors::GRAPH_NODE_SELECTED_BORDER)}
+                            --
+                            Text({folder.clone()})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::GRAPH_NODE_SELECTED_BORDER})
+                        ]
+                    })
+                    .id();
+                commands
+                    .entity(bc_entity)
+                    .add_children(&[home_btn, sep, folder_lbl]);
+            }
+            GraphScope::Script(path) => {
+                bc_node.display = Display::Flex;
+                let home_btn = spawn_breadcrumb_home(&mut commands);
+                commands.entity(bc_entity).add_child(home_btn);
+
+                if let Some(folder) = nested_story_folder(path) {
+                    let sep1 = spawn_breadcrumb_sep(&mut commands);
+                    let folder_btn = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(4),
+                                padding: UiRect::axes(px(5), px(2)),
+                                border_radius: BorderRadius::all(px(3)),
+                            }
+                            BackgroundColor({colors::GRAPH_PORT_BG})
+                            BreadcrumbFolderButton({folder.clone()})
+                            Tooltip("Up to Folder Graph (Esc)")
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_breadcrumb_folder_press)
+                            Children [
+                                @{icons::icon(Icon::Folder, 11.0, colors::PAUSE_AMBER)}
+                                --
+                                Text({folder})
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                    font_size: FontSize::Px(11.0),
+                                }
+                                TextColor({colors::TEXT_PRIMARY})
+                            ]
+                        })
+                        .id();
+                    commands.entity(bc_entity).add_children(&[sep1, folder_btn]);
+                }
+
+                let sep2 = spawn_breadcrumb_sep(&mut commands);
+                let script_name = display_script_name(path);
+                let script_lbl = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(4),
+                        }
+                        Children [
+                            @{icons::icon(Icon::Layers, 11.5, colors::GRAPH_NODE_SELECTED_BORDER)}
+                            --
+                            Text({script_name})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::GRAPH_NODE_SELECTED_BORDER})
+                        ]
+                    })
+                    .id();
+                commands.entity(bc_entity).add_children(&[sep2, script_lbl]);
+            }
         }
     }
 
     commands.entity(world_entity).despawn_children();
     commands.entity(wire_layer_entity).despawn_children();
 
-    // 1. Spawn Script & Folder node cards inside GraphWorldLayer (with smooth transition from previous pos).
+    let active_cmd_line = if let GraphScope::Script(ref scope_path) = project.graph_scope
+        && project.active_tab.as_deref() == Some(scope_path.as_str())
+    {
+        project.selected_command_item().map(|c| c.line)
+    } else {
+        None
+    };
+    let selected_block_from_cmd = active_cmd_line.and_then(|l| display_graph.block_for_line(l));
+    let playing_block_from_rt = if let GraphScope::Script(ref scope_path) = project.graph_scope
+        && runtime_script.as_deref() == Some(scope_path.as_str())
+    {
+        runtime_line.and_then(|l| display_graph.block_for_line(l))
+    } else {
+        None
+    };
+
+    // 1. Spawn Script, Folder, or Level-3 Basic Block node cards inside GraphWorldLayer.
     for node in &display_graph.nodes {
-        let is_selected = project.selected_graph_node.as_deref() == Some(node.id.as_str());
-        let is_playing = runtime_script.as_deref().is_some_and(|rs| match &node.kind {
-            GraphNodeKind::Script { path } => path == rs,
-            GraphNodeKind::Folder { scripts, .. } => scripts.iter().any(|s| s == rs),
-        });
+        let is_selected = if in_script_scope {
+            selected_block_from_cmd == Some(node.id.as_str())
+                || project.selected_graph_node.as_deref() == Some(node.id.as_str())
+        } else {
+            project.selected_graph_node.as_deref() == Some(node.id.as_str())
+        };
+        let is_playing = match &node.kind {
+            GraphNodeKind::Script { path } => runtime_script.as_deref() == Some(path.as_str()),
+            GraphNodeKind::Folder { scripts, .. } => runtime_script
+                .as_deref()
+                .is_some_and(|rs| scripts.iter().any(|s| s == rs)),
+            GraphNodeKind::Block { .. } => playing_block_from_rt == Some(node.id.as_str()),
+        };
         let start_pos = sync
             .last_rendered_positions
             .get(&node.id)
@@ -1457,14 +1921,14 @@ fn rebuild_graph_ui_on_change(
             project.active_tab.as_deref(),
             is_selected,
             is_playing,
-            project.show_call_wires,
+            project.show_call_wires || in_script_scope,
         );
         commands.entity(world_entity).add_child(card);
     }
 
     // 2. Spawn GPU cubic Bezier wire nodes inside GraphWireLayer.
     for edge in &display_graph.edges {
-        if edge.is_call && !project.show_call_wires {
+        if !in_script_scope && edge.is_call && !edge.is_sequence_chain && !project.show_call_wires {
             continue;
         }
         let highlighted = project.selected_graph_node.as_deref().is_some_and(|sel| {
@@ -1499,10 +1963,58 @@ fn rebuild_graph_ui_on_change(
                     target_script: edge.target_script.clone(),
                     conditional: edge.conditional,
                     is_call: edge.is_call,
+                    fade_exit: false,
                 },
             ))
             .id();
         commands.entity(wire_layer_entity).add_child(wire);
+    }
+
+    // 2b. In Level-3 Script CFG, spawn fading outward exit rays for blocks that jump/call external scripts.
+    if in_script_scope {
+        for node in &display_graph.nodes {
+            for port in &node.outgoing_ports {
+                if !port.is_entry_target {
+                    continue;
+                }
+                let highlighted = project.selected_graph_node.as_deref() == Some(node.id.as_str());
+                let (color, width, dash_count, dash_ratio) =
+                    wire_style_params(port.is_call, port.conditional, highlighted, 140.0, 1.0);
+                let mat_handle = wire_materials.add(ConnectionMaterial {
+                    color,
+                    width,
+                    dash_count,
+                    dash_ratio,
+                    fade_end: 1.0,
+                    ..default()
+                });
+                let wire = commands
+                    .spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0),
+                            top: px(0),
+                            width: px(2),
+                            height: px(2),
+                            ..default()
+                        },
+                        Visibility::Hidden,
+                        MaterialNode(mat_handle),
+                        Pickable::IGNORE,
+                        GraphWireView {
+                            source_node_id: node.id.clone(),
+                            source_port_index: port.port_index,
+                            target_node_id: port.target_node_id.clone(),
+                            target_script: port.target_script.clone(),
+                            conditional: port.conditional,
+                            is_call: port.is_call,
+                            fade_exit: true,
+                        },
+                    ))
+                    .id();
+                commands.entity(wire_layer_entity).add_child(wire);
+            }
+        }
     }
 
     // 3. Rebuild bottom-right interactive Minimap silhouettes + inverted dark mask + viewport frame.
@@ -1511,11 +2023,19 @@ fn rebuild_graph_ui_on_change(
         commands.entity(minimap_entity).despawn_children();
         if !display_graph.nodes.is_empty() {
             for node in &display_graph.nodes {
-                let is_selected = project.selected_graph_node.as_deref() == Some(node.id.as_str());
-                let is_playing = runtime_script.as_deref().is_some_and(|rs| match &node.kind {
-                    GraphNodeKind::Script { path } => path == rs,
-                    GraphNodeKind::Folder { scripts, .. } => scripts.iter().any(|s| s == rs),
-                });
+                let is_selected = if in_script_scope {
+                    selected_block_from_cmd == Some(node.id.as_str())
+                        || project.selected_graph_node.as_deref() == Some(node.id.as_str())
+                } else {
+                    project.selected_graph_node.as_deref() == Some(node.id.as_str())
+                };
+                let is_playing = match &node.kind {
+                    GraphNodeKind::Script { path } => runtime_script.as_deref() == Some(path.as_str()),
+                    GraphNodeKind::Folder { scripts, .. } => runtime_script
+                        .as_deref()
+                        .is_some_and(|rs| scripts.iter().any(|s| s == rs)),
+                    GraphNodeKind::Block { .. } => playing_block_from_rt == Some(node.id.as_str()),
+                };
                 let fill = if is_playing {
                     colors::GRAPH_NODE_ACTIVE_BORDER.with_alpha(0.88)
                 } else if is_selected {
@@ -1596,8 +2116,39 @@ fn rebuild_graph_ui_on_change(
     }
 }
 
-/// Fast in-place highlight sync when only selection, active tab, or currently playing script changes.
-/// Avoids despawning & respawning all 80+ graph cards and wires on every click!
+fn spawn_breadcrumb_home(commands: &mut Commands) -> Entity {
+    commands
+        .spawn_scene(bsn! {
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(px(5), px(3)),
+                border_radius: BorderRadius::all(px(3)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG})
+            BreadcrumbHomeButton
+            Tooltip("Back to Graph Root (Esc)")
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_breadcrumb_home_press)
+            Children [
+                @{icons::icon(Icon::House, 12.5, colors::TEXT_PRIMARY)}
+            ]
+        })
+        .id()
+}
+
+fn spawn_breadcrumb_sep(commands: &mut Commands) -> Entity {
+    commands
+        .spawn_scene(bsn! {
+            @{icons::icon(Icon::ChevronRight, 11.5, colors::TEXT_MUTED)}
+        })
+        .id()
+}
+
+/// Fast in-place highlight sync when only selection, active tab, or currently playing script/line changes.
+/// Avoids despawning & respawning graph cards and wires on every click, AND provides live
+/// Command List <-> Basic Block and Runtime Line -> Basic Block sync in Level-3 Script CFG!
 fn sync_graph_selection_and_playing_styles(
     project: Res<EditorProject>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
@@ -1616,23 +2167,89 @@ fn sync_graph_selection_and_playing_styles(
     let runtime_script = runtime_status
         .as_deref()
         .and_then(|s| s.current_script.as_deref());
+    let in_script_scope = matches!(project.graph_scope, GraphScope::Script(_));
+    let effective_rt_line = if let GraphScope::Script(ref scope_path) = project.graph_scope
+        && runtime_script == Some(scope_path.as_str())
+    {
+        runtime_status.as_deref().and_then(|s| s.current_line)
+    } else {
+        None
+    };
+
     if sync.last_selected_node == project.selected_graph_node
+        && sync.last_selected_cmd == project.selected_command
         && sync.last_active_tab == project.active_tab
         && sync.last_runtime_script.as_deref() == runtime_script
+        && sync.last_runtime_line == effective_rt_line
     {
         return;
     }
     sync.last_selected_node = project.selected_graph_node.clone();
+    sync.last_selected_cmd = project.selected_command;
     sync.last_active_tab = project.active_tab.clone();
     sync.last_runtime_script = runtime_script.map(ToString::to_string);
+    sync.last_runtime_line = effective_rt_line;
+
+    // In Level-3 Script CFG, resolve the narrowest Basic Block covering the selected command line
+    // and the currently executing runtime line (O(blocks), zero re-parsing!).
+    let selected_cmd_line = if let GraphScope::Script(ref scope_path) = project.graph_scope
+        && project.active_tab.as_deref() == Some(scope_path.as_str())
+    {
+        project.selected_command_item().map(|c| c.line)
+    } else {
+        None
+    };
+
+    let mut narrowest_sel_block: Option<(usize, String)> = None;
+    let mut narrowest_rt_block: Option<(usize, String)> = None;
+    if in_script_scope {
+        for (card, _, _) in &q_cards {
+            if let Some((start_line, end_line)) = card.block_line_range {
+                let span_len = end_line.saturating_sub(start_line);
+                if let Some(sel_line) = selected_cmd_line
+                    && sel_line >= start_line
+                    && sel_line <= end_line
+                    && narrowest_sel_block
+                        .as_ref()
+                        .is_none_or(|(best, _)| span_len < *best)
+                {
+                    narrowest_sel_block = Some((span_len, card.node_id.clone()));
+                }
+                if let Some(rt_line) = effective_rt_line
+                    && rt_line >= start_line
+                    && rt_line <= end_line
+                    && narrowest_rt_block
+                        .as_ref()
+                        .is_none_or(|(best, _)| span_len < *best)
+                {
+                    narrowest_rt_block = Some((span_len, card.node_id.clone()));
+                }
+            }
+        }
+    }
+    let active_sel_block_id = narrowest_sel_block.map(|(_, id)| id);
+    let active_rt_block_id = narrowest_rt_block.map(|(_, id)| id);
 
     let mut playing_node_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut selected_node_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (mut card, mut style, mut border) in &mut q_cards {
-        let is_selected = project.selected_graph_node.as_deref() == Some(card.node_id.as_str());
-        let is_playing = runtime_script
-            .is_some_and(|rs| card.member_scripts.iter().any(|s| s == rs));
+        let is_selected = if in_script_scope {
+            active_sel_block_id.as_deref() == Some(card.node_id.as_str())
+                || (active_sel_block_id.is_none()
+                    && project.selected_graph_node.as_deref() == Some(card.node_id.as_str()))
+        } else {
+            project.selected_graph_node.as_deref() == Some(card.node_id.as_str())
+        };
+        let is_playing = if in_script_scope {
+            active_rt_block_id.as_deref() == Some(card.node_id.as_str())
+        } else {
+            runtime_script.is_some_and(|rs| card.member_scripts.iter().any(|s| s == rs))
+        };
         if is_playing {
             playing_node_ids.insert(card.node_id.clone());
+        }
+        if is_selected {
+            selected_node_ids.insert(card.node_id.clone());
         }
         if card.is_selected != is_selected || card.is_playing != is_playing {
             card.is_selected = is_selected;
@@ -1676,7 +2293,7 @@ fn sync_graph_selection_and_playing_styles(
 
     for (mm_rect, mut bg) in &mut q_minimap_nodes {
         let is_playing = playing_node_ids.contains(&mm_rect.node_id);
-        let is_selected = project.selected_graph_node.as_deref() == Some(mm_rect.node_id.as_str());
+        let is_selected = selected_node_ids.contains(&mm_rect.node_id);
         let desired_fill = if is_playing {
             colors::GRAPH_NODE_ACTIVE_BORDER.with_alpha(0.88)
         } else if is_selected {
@@ -1754,14 +2371,24 @@ fn spawn_graph_node_card(
     let primary_script = match &node.kind {
         GraphNodeKind::Script { path } => Some(path.clone()),
         GraphNodeKind::Folder { scripts, .. } => scripts.first().cloned(),
+        GraphNodeKind::Block { script_path, .. } => Some(script_path.clone()),
     };
     let member_scripts = match &node.kind {
         GraphNodeKind::Script { path } => vec![path.clone()],
         GraphNodeKind::Folder { scripts, .. } => scripts.clone(),
+        GraphNodeKind::Block { script_path, .. } => vec![script_path.clone()],
     };
     let folder_name = match &node.kind {
         GraphNodeKind::Folder { folder, .. } => Some(folder.clone()),
-        GraphNodeKind::Script { .. } => None,
+        GraphNodeKind::Script { .. } | GraphNodeKind::Block { .. } => None,
+    };
+    let block_line_range = match &node.kind {
+        GraphNodeKind::Block {
+            start_line,
+            end_line,
+            ..
+        } => Some((*start_line, *end_line)),
+        _ => None,
     };
     let is_folder = folder_name.is_some();
     let card_bg = if is_folder {
@@ -1770,26 +2397,53 @@ fn spawn_graph_node_card(
         colors::GRAPH_NODE_BG
     };
     let title = node.title.clone();
-    let header_icon = if is_folder {
-        Icon::Folder
-    } else if is_playing {
-        Icon::Play
-    } else {
-        Icon::FileText
+    let (header_icon, header_icon_color) = match &node.kind {
+        GraphNodeKind::Folder { .. } => (
+            Icon::Folder,
+            if is_playing {
+                colors::GRAPH_NODE_ACTIVE_BORDER
+            } else {
+                colors::PAUSE_AMBER
+            },
+        ),
+        GraphNodeKind::Script { .. } => (
+            if is_playing { Icon::Play } else { Icon::FileText },
+            if is_playing {
+                colors::GRAPH_NODE_ACTIVE_BORDER
+            } else if is_selected {
+                colors::GRAPH_NODE_SELECTED_BORDER
+            } else {
+                colors::TEXT_MUTED
+            },
+        ),
+        GraphNodeKind::Block { block_kind, .. } => {
+            let (ic, col) = match block_kind {
+                BasicBlockKind::Sequence => (Icon::List, colors::TEXT_MUTED),
+                BasicBlockKind::Branch => (Icon::GitFork, colors::PAUSE_AMBER),
+                BasicBlockKind::Choice => (Icon::GitBranch, colors::PLAY_GREEN),
+                BasicBlockKind::Loop => (Icon::Repeat, colors::CALL_CYAN),
+                BasicBlockKind::Exit => (Icon::LogOut, colors::GRAPH_NODE_SELECTED_BORDER),
+            };
+            (
+                if is_playing { Icon::Play } else { ic },
+                if is_playing {
+                    colors::GRAPH_NODE_ACTIVE_BORDER
+                } else {
+                    col
+                },
+            )
+        }
     };
-    let header_icon_color = if is_playing {
-        colors::GRAPH_NODE_ACTIVE_BORDER
-    } else if is_folder {
-        colors::PAUSE_AMBER
-    } else if is_selected {
-        colors::GRAPH_NODE_SELECTED_BORDER
-    } else {
-        colors::TEXT_MUTED
-    };
-    let desc = if is_folder {
-        format!("{} · double-click", node.description)
-    } else {
-        node.description.clone()
+    let desc = match &node.kind {
+        GraphNodeKind::Folder { .. } => format!("{} · double-click", node.description),
+        GraphNodeKind::Script { .. } => {
+            if node.description.is_empty() {
+                "double-click for blocks".to_string()
+            } else {
+                node.description.clone()
+            }
+        }
+        GraphNodeKind::Block { .. } => node.description.clone(),
     };
     let node_id = node.id.clone();
 
@@ -1814,6 +2468,7 @@ fn spawn_graph_node_card(
                 primary_script: {primary_script},
                 member_scripts: {member_scripts},
                 folder_name: {folder_name},
+                block_line_range: {block_line_range},
                 is_folder: {is_folder},
                 is_selected: {is_selected},
                 is_playing: {is_playing},
@@ -1869,6 +2524,43 @@ fn spawn_graph_node_card(
             ]
         })
         .id();
+
+    // Level-3 Basic Block statement preview lines (dialogues / conditions / key cues)
+    if let GraphNodeKind::Block { preview_lines, .. } = &node.kind
+        && !preview_lines.is_empty()
+    {
+        let preview_box = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(2),
+                    padding: UiRect::axes(px(7), px(5)),
+                    border_radius: BorderRadius::all(px(4)),
+                    overflow: Overflow::clip(),
+                }
+                BackgroundColor({colors::GRAPH_BG.with_alpha(0.75)})
+                Pickable::IGNORE
+            })
+            .id();
+        for line in preview_lines {
+            let lbl = commands
+                .spawn_scene(bsn! {
+                    Text({line.clone()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY.with_alpha(0.88)})
+                    TextLayout { linebreak: LineBreak::NoWrap }
+                    Pickable::IGNORE
+                })
+                .id();
+            commands.entity(preview_box).add_child(lbl);
+        }
+        commands.entity(card).add_child(preview_box);
+    }
 
     // Folder scripts preview (capped to MAX_FOLDER_PREVIEW_SCRIPTS so 60-script chapters stay
     // compact & non-overlapping; double-click card to drill into the full folder subgraph).
@@ -1994,7 +2686,8 @@ fn spawn_graph_node_card(
         let has_via = !via_text.is_empty();
 
         // Render entry/portal hubs AND collapsed `story.call` ports as clickable compact badges.
-        if port.is_entry_target || (port.is_call && !show_call_wires) {
+        // Sequential call-chain hops (`port.is_sequence_chain`) always keep their live output port dot.
+        if port.is_entry_target || (port.is_call && !port.is_sequence_chain && !show_call_wires) {
             if rendered_collapsed_badges >= MAX_COLLAPSED_BADGES {
                 hidden_collapsed_badges += 1;
                 continue;
@@ -2012,11 +2705,15 @@ fn spawn_graph_node_card(
             };
             let badge_accent = if port.is_call {
                 colors::CALL_CYAN
+            } else if port.conditional {
+                colors::PLAY_GREEN
             } else {
                 colors::TEXT_MUTED
             };
             let badge_border = if port.is_call {
                 colors::CALL_CYAN.with_alpha(0.35)
+            } else if port.conditional {
+                colors::PLAY_GREEN.with_alpha(0.35)
             } else {
                 colors::PANEL_BORDER
             };
@@ -2025,9 +2722,10 @@ fn spawn_graph_node_card(
                     Node {
                         width: percent(100),
                         display: Display::Flex,
-                        flex_direction: FlexDirection::Column,
-                        align_items: AlignItems::End,
-                        row_gap: px(2),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        column_gap: px(6),
                         padding: UiRect::axes(px(7), px(4)),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
@@ -2038,49 +2736,87 @@ fn spawn_graph_node_card(
                         target_node_id: {port.target_node_id.clone()},
                         target_script: {port.target_script.clone()},
                     }
-                    Tooltip("Jump to Target Node")
+                    Tooltip("Jump to Target Script")
                     EntityCursor::System(SystemCursorIcon::Pointer)
                     on(on_portal_badge_press)
                     Children [
                         Node {
+                            flex_grow: 1.0,
+                            min_width: px(0),
                             display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: px(4),
+                            flex_direction: FlexDirection::Column,
+                            align_items: AlignItems::End,
+                            row_gap: px(2),
                         }
+                        Pickable::IGNORE
                         Children [
-                            @{icons::icon(badge_glyph, 11.0, badge_accent)}
+                            Node {
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(4),
+                            }
+                            Pickable::IGNORE
+                            Children [
+                                @{icons::icon(badge_glyph, 11.0, badge_accent)}
+                                --
+                                Text({badge_text})
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                    font_size: FontSize::Px(11.0),
+                                }
+                                TextColor({badge_accent})
+                                Pickable::IGNORE
+                            ]
                             --
-                            Text({badge_text})
+                            Text({cond_text})
+                            Node {
+                                display: {if has_cond { Display::Flex } else { Display::None }},
+                            }
                             TextFont {
                                 font: FontSourceTemplate::Handle(fonts::REGULAR),
-                                font_size: FontSize::Px(11.0),
+                                font_size: FontSize::Px(10.0),
                             }
-                            TextColor({badge_accent})
+                            TextColor({colors::TEXT_COMMENT})
+                            Pickable::IGNORE
+                            --
+                            Text({via_text})
+                            Node {
+                                display: {if has_via { Display::Flex } else { Display::None }},
+                            }
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({colors::CALL_CYAN.with_alpha(0.8)})
+                            Pickable::IGNORE
                         ]
-                        --
-                        Text({cond_text})
-                        Node {
-                            display: {if has_cond { Display::Flex } else { Display::None }},
-                        }
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: FontSize::Px(10.0),
-                        }
-                        TextColor({colors::TEXT_COMMENT})
-                        --
-                        Text({via_text})
-                        Node {
-                            display: {if has_via { Display::Flex } else { Display::None }},
-                        }
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(9.5),
-                        }
-                        TextColor({colors::CALL_CYAN.with_alpha(0.8)})
                     ]
                 })
                 .id();
+            // In Level-3 Script CFG blocks, attach a live right-side output dot so a fading exit wire
+            // radiates outward from this external script portal.
+            if matches!(node.kind, GraphNodeKind::Block { .. }) {
+                let exit_dot = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: px(9),
+                            height: px(9),
+                            flex_shrink: 0.0,
+                            border: UiRect::all(px(1.5)),
+                            border_radius: BorderRadius::all(px(5)),
+                        }
+                        BackgroundColor({colors::GRAPH_BG})
+                        BorderColor::all(badge_accent)
+                        GraphOutputPortAnchor {
+                            node_id: {node_id.clone()},
+                            port_index: {port.port_index},
+                        }
+                        Pickable::IGNORE
+                    })
+                    .id();
+                commands.entity(badge_row).add_child(exit_dot);
+            }
             commands.entity(card).add_child(badge_row);
             continue;
         }
@@ -2092,7 +2828,9 @@ fn spawn_graph_node_card(
         } else {
             colors::TEXT_MUTED
         };
-        let target_text = if port.is_call {
+        let target_text = if port.is_sequence_chain {
+            format!("-> {}", port.target_label)
+        } else if port.is_call {
             format!("call {}", port.target_label)
         } else {
             format!("-> {}", port.target_label)
@@ -2204,6 +2942,7 @@ fn spawn_graph_node_card(
 /// while culling offscreen wires and shrinking each wire quad to its tight Bezier bounding box.
 fn update_wire_endpoints(
     project: Res<EditorProject>,
+    view: Res<GraphCanvasView>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     time: Res<Time>,
     mut materials: ResMut<Assets<ConnectionMaterial>>,
@@ -2269,22 +3008,29 @@ fn update_wire_endpoints(
             continue;
         };
 
-        // Prefer matching the specific script row anchor inside a Folder node; fall back to node header anchor.
-        let dst_center = inputs_map
-            .get(&(wire.target_node_id.as_str(), Some(wire.target_script.as_str())))
-            .or_else(|| inputs_map.get(&(wire.target_node_id.as_str(), None)))
-            .copied();
-
-        let Some(dst_center) = dst_center else {
-            if *vis != Visibility::Hidden {
-                *vis = Visibility::Hidden;
-            }
-            continue;
+        let (dst_center, dx) = if wire.fade_exit {
+            // Extend an outward fading exit wire horizontally from the external portal port dot.
+            let ray_len = (140.0 * view.zoom.max(MIN_ZOOM)).clamp(56.0, 260.0) * scale_factor;
+            (src_center + Vec2::new(ray_len, 0.0), ray_len * 0.42)
+        } else {
+            // Prefer matching the specific script row anchor inside a Folder node; fall back to node header anchor.
+            let dst = inputs_map
+                .get(&(wire.target_node_id.as_str(), Some(wire.target_script.as_str())))
+                .or_else(|| inputs_map.get(&(wire.target_node_id.as_str(), None)))
+                .copied();
+            let Some(dst) = dst else {
+                if *vis != Visibility::Hidden {
+                    *vis = Visibility::Hidden;
+                }
+                continue;
+            };
+            let dx = ((dst.x - src_center.x).abs() * 0.5)
+                .clamp(56.0 * scale_factor, 220.0 * scale_factor);
+            (dst, dx)
         };
 
         let p0_vp = src_center - vp_top_left;
         let p3_vp = dst_center - vp_top_left;
-        let dx = ((p3_vp.x - p0_vp.x).abs() * 0.5).clamp(56.0 * scale_factor, 220.0 * scale_factor);
         let p1_vp = p0_vp + Vec2::new(dx, 0.0);
         let p2_vp = p3_vp - Vec2::new(dx, 0.0);
 
@@ -2355,6 +3101,7 @@ fn update_wire_endpoints(
             0.0
         };
         let feather = 1.0 * scale_factor;
+        let fade_end = if wire.fade_exit { 1.0 } else { 0.0 };
 
         // Avoid mutating Assets<ConnectionMaterial> (and triggering GPU re-upload) when unchanged.
         if let Some(existing) = materials.get(&mat_node.0) {
@@ -2365,7 +3112,8 @@ fn update_wire_endpoints(
                 && existing.color.distance_squared(color) < 1e-5
                 && (existing.width - width).abs() < 0.01
                 && (existing.dash_count - dash_count).abs() < 0.01
-                && (existing.dash_offset - dash_offset).abs() < 0.005;
+                && (existing.dash_offset - dash_offset).abs() < 0.005
+                && (existing.fade_end - fade_end).abs() < 0.01;
             if same {
                 continue;
             }
@@ -2382,6 +3130,367 @@ fn update_wire_endpoints(
             mat.dash_count = dash_count;
             mat.dash_ratio = dash_ratio;
             mat.dash_offset = dash_offset;
+            mat.fade_end = fade_end;
+        }
+    }
+}
+
+fn rebuild_context_menu_on_change(
+    project: Res<EditorProject>,
+    mut menu: ResMut<GraphContextMenuState>,
+    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    mut q_overlay: Query<(Entity, &mut Node), With<GraphContextMenuOverlay>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if menu.last_built_revision == menu.revision {
+        return;
+    }
+    let Ok((overlay_ent, mut style)) = q_overlay.single_mut() else {
+        return;
+    };
+    menu.last_built_revision = menu.revision;
+    redraw.write(RequestRedraw);
+
+    commands.entity(overlay_ent).despawn_children();
+    if !menu.open {
+        style.display = Display::None;
+        return;
+    }
+
+    let vp_logical = q_vp
+        .single()
+        .map(|c| c.size() * c.inverse_scale_factor())
+        .unwrap_or(Vec2::new(720.0, 340.0));
+
+    enum MenuItemSpec {
+        Action {
+            icon: Icon,
+            label: String,
+            action: GraphContextAction,
+            danger: bool,
+        },
+        Divider,
+    }
+
+    let mut items: Vec<MenuItemSpec> = Vec::new();
+    match &menu.target {
+        ContextMenuTarget::Canvas => match &project.graph_scope {
+            GraphScope::Root => {
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::FilePlus,
+                    label: "New Script".to_string(),
+                    action: GraphContextAction::NewScriptHere,
+                    danger: false,
+                });
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::FolderPlus,
+                    label: "New Folder".to_string(),
+                    action: GraphContextAction::NewFolderHere,
+                    danger: false,
+                });
+                items.push(MenuItemSpec::Divider);
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::LayoutGrid,
+                    label: "Auto-Arrange Layout".to_string(),
+                    action: GraphContextAction::AutoArrange,
+                    danger: false,
+                });
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::Maximize,
+                    label: "Fit Graph to View".to_string(),
+                    action: GraphContextAction::FitGraph,
+                    danger: false,
+                });
+            }
+            GraphScope::Folder(_folder) => {
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::FilePlus,
+                    label: "New Script".to_string(),
+                    action: GraphContextAction::NewScriptHere,
+                    danger: false,
+                });
+                items.push(MenuItemSpec::Divider);
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::LayoutGrid,
+                    label: "Auto-Arrange Layout".to_string(),
+                    action: GraphContextAction::AutoArrange,
+                    danger: false,
+                });
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::Maximize,
+                    label: "Fit Graph to View".to_string(),
+                    action: GraphContextAction::FitGraph,
+                    danger: false,
+                });
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::ArrowLeft,
+                    label: "Back to Home".to_string(),
+                    action: GraphContextAction::StepUpScope,
+                    danger: false,
+                });
+            }
+            GraphScope::Script(_) => {
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::LayoutGrid,
+                    label: "Auto-Arrange Blocks".to_string(),
+                    action: GraphContextAction::AutoArrange,
+                    danger: false,
+                });
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::Maximize,
+                    label: "Fit Graph to View".to_string(),
+                    action: GraphContextAction::FitGraph,
+                    danger: false,
+                });
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::ArrowLeft,
+                    label: "Up to Parent Graph".to_string(),
+                    action: GraphContextAction::StepUpScope,
+                    danger: false,
+                });
+            }
+        },
+        ContextMenuTarget::ScriptNode { path } => {
+            items.push(MenuItemSpec::Action {
+                icon: Icon::FileText,
+                label: "Open Script".to_string(),
+                action: GraphContextAction::OpenScript(path.clone()),
+                danger: false,
+            });
+            items.push(MenuItemSpec::Action {
+                icon: Icon::Layers,
+                label: "Inspect Script CFG".to_string(),
+                action: GraphContextAction::InspectScriptCfg(path.clone()),
+                danger: false,
+            });
+            items.push(MenuItemSpec::Action {
+                icon: Icon::FilePlay,
+                label: "Run Script".to_string(),
+                action: GraphContextAction::RunScript(path.clone()),
+                danger: false,
+            });
+            if path != &project.startup_script {
+                items.push(MenuItemSpec::Divider);
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::Trash2,
+                    label: "Delete Script".to_string(),
+                    action: GraphContextAction::DeleteScript(path.clone()),
+                    danger: true,
+                });
+            }
+        }
+        ContextMenuTarget::FolderNode { folder } => {
+            items.push(MenuItemSpec::Action {
+                icon: Icon::FolderOpen,
+                label: format!("Open {folder}"),
+                action: GraphContextAction::OpenFolder(folder.clone()),
+                danger: false,
+            });
+            items.push(MenuItemSpec::Action {
+                icon: Icon::FilePlus,
+                label: "New Script in Folder".to_string(),
+                action: GraphContextAction::NewScriptInFolder(folder.clone()),
+                danger: false,
+            });
+            items.push(MenuItemSpec::Divider);
+            items.push(MenuItemSpec::Action {
+                icon: Icon::Trash2,
+                label: "Delete Folder Scripts".to_string(),
+                action: GraphContextAction::DeleteFolder(folder.clone()),
+                danger: true,
+            });
+        }
+    }
+
+    let approx_h = items
+        .iter()
+        .map(|it| match it {
+            MenuItemSpec::Action { .. } => 30.0,
+            MenuItemSpec::Divider => 9.0,
+        })
+        .sum::<f32>()
+        + 12.0;
+    let clamped_x = menu.screen_pos.x.clamp(6.0, (vp_logical.x - 204.0).max(6.0));
+    let clamped_y = menu.screen_pos.y.clamp(6.0, (vp_logical.y - approx_h - 6.0).max(6.0));
+    style.left = px(clamped_x);
+    style.top = px(clamped_y);
+    style.display = Display::Flex;
+
+    for item in items {
+        let child = match item {
+            MenuItemSpec::Divider => commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        height: px(1),
+                        margin: UiRect::vertical(px(3)),
+                    }
+                    BackgroundColor({colors::PANEL_BORDER})
+                    Pickable::IGNORE
+                })
+                .id(),
+            MenuItemSpec::Action {
+                icon,
+                label,
+                action,
+                danger,
+            } => {
+                let fg = if danger {
+                    colors::ERROR_RED
+                } else {
+                    colors::TEXT_PRIMARY
+                };
+                let icon_color = if danger {
+                    colors::ERROR_RED
+                } else {
+                    colors::TEXT_MUTED
+                };
+                commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            height: px(28),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            padding: UiRect::horizontal(px(8)),
+                            column_gap: px(8),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BackgroundColor({Color::NONE})
+                        action
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_context_action_press)
+                        on(on_context_action_over)
+                        on(on_context_action_out)
+                        Children [
+                            @{icons::icon(icon, 13.0, icon_color)}
+                            --
+                            Text({label})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(12.0),
+                            }
+                            TextColor({fg})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id()
+            }
+        };
+        commands.entity(overlay_ent).add_child(child);
+    }
+}
+
+fn on_context_action_over(
+    over: On<PointerOver>,
+    mut q: Query<&mut BackgroundColor, With<GraphContextAction>>,
+) {
+    if let Ok(mut bg) = q.get_mut(over.event_target()) {
+        bg.0 = colors::ROW_HOVER;
+    }
+}
+
+fn on_context_action_out(
+    out: On<PointerOut>,
+    mut q: Query<&mut BackgroundColor, With<GraphContextAction>>,
+) {
+    if let Ok(mut bg) = q.get_mut(out.event_target()) {
+        bg.0 = Color::NONE;
+    }
+}
+
+fn on_context_action_press(
+    mut press: On<PointerPress>,
+    actions: Query<&GraphContextAction>,
+    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    mut project: ResMut<EditorProject>,
+    mut view: ResMut<GraphCanvasView>,
+    mut menu: ResMut<GraphContextMenuState>,
+    mut playback: ResMut<ViewportPlaybackState>,
+    mut control: MessageWriter<RuntimeControl>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(action) = actions.get(press.event_target()).cloned() else {
+        return;
+    };
+    press.propagate(false);
+    let world_pos = menu.world_pos;
+    menu.close();
+
+    match action {
+        GraphContextAction::NewScriptHere => {
+            let folder = match &project.graph_scope {
+                GraphScope::Folder(f) => Some(f.clone()),
+                _ => None,
+            };
+            project.create_new_script_at(folder.as_deref(), Some(world_pos));
+        }
+        GraphContextAction::NewFolderHere => {
+            project.create_new_folder_script_at(Some(world_pos));
+        }
+        GraphContextAction::AutoArrange => {
+            project.auto_layout_graph();
+        }
+        GraphContextAction::FitGraph => {
+            let graph = active_display_graph(&project);
+            if !graph.nodes.is_empty() {
+                let mut min_pt = Vec2::splat(f32::MAX);
+                let mut max_pt = Vec2::splat(f32::MIN);
+                for node in &graph.nodes {
+                    min_pt = min_pt.min(node.position);
+                    max_pt = max_pt.max(node.position + Vec2::new(240.0, 160.0));
+                }
+                let bounds = (max_pt - min_pt).max(Vec2::splat(100.0));
+                let vp_size = q_vp
+                    .single()
+                    .map(|c| c.size() * c.inverse_scale_factor())
+                    .unwrap_or(Vec2::new(720.0, 340.0));
+                let scale_x = (vp_size.x - 48.0) / bounds.x;
+                let scale_y = (vp_size.y - 48.0) / bounds.y;
+                view.target_zoom = scale_x.min(scale_y).clamp(MIN_ZOOM, 1.25);
+                let center_world = (min_pt + max_pt) * 0.5;
+                view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+            }
+        }
+        GraphContextAction::StepUpScope => {
+            if project.step_up_graph_scope() {
+                view.target_offset = Vec2::new(24.0, 48.0);
+                view.target_zoom = 0.92;
+            }
+        }
+        GraphContextAction::OpenScript(path) => {
+            project.open_script(&path);
+        }
+        GraphContextAction::InspectScriptCfg(path) => {
+            project.enter_script_scope(path);
+            view.target_offset = Vec2::new(32.0, 58.0);
+            view.target_zoom = 0.96;
+        }
+        GraphContextAction::RunScript(path) => {
+            if project.has_dirty_documents() {
+                let _ = project.save_all_dirty();
+            }
+            playback.paused = false;
+            control.write(RuntimeControl::PlayScript { path: path.clone() });
+            project.log_info(format!("Running {path}..."));
+        }
+        GraphContextAction::DeleteScript(path) => {
+            project.delete_script(&path);
+        }
+        GraphContextAction::OpenFolder(folder) => {
+            project.enter_folder_scope(folder);
+            view.target_offset = Vec2::new(32.0, 58.0);
+            view.target_zoom = 0.96;
+        }
+        GraphContextAction::NewScriptInFolder(folder) => {
+            project.create_new_script_at(Some(&folder), None);
+        }
+        GraphContextAction::DeleteFolder(folder) => {
+            project.delete_folder(&folder);
         }
     }
 }
@@ -2434,5 +3543,47 @@ mod tests {
         let pan_br_mm = (Vec2::new(2200.0, 1200.0) - p_pan.world_origin) * p_pan.scale;
         assert!(node_tl_mm.x >= 0.0 && node_tl_mm.y >= 0.0);
         assert!(pan_br_mm.x <= MINIMAP_W + 0.5 && pan_br_mm.y <= MINIMAP_H + 0.5);
+    }
+
+    #[test]
+    fn coupled_zoom_animation_has_zero_anchor_drift_far_from_origin() {
+        let anchor = Vec2::new(360.0, 200.0);
+        let world_anchor = Vec2::new(24_000.0, 15_000.0);
+        let z0 = 0.85_f32;
+        let z1 = 1.15_f32;
+
+        let mut view = GraphCanvasView {
+            offset: anchor - world_anchor * z0,
+            zoom: z0,
+            target_offset: anchor - world_anchor * z1,
+            target_zoom: z1,
+            ..default()
+        };
+
+        let factor = 1.0 - (-16.0_f32 * (1.0 / 60.0)).exp();
+        let mut steps = 0usize;
+        let mut max_drift = 0.0_f32;
+        let mut max_step_jump = 0.0_f32;
+        let mut prev_screen = world_anchor * view.zoom + view.offset;
+
+        while step_coupled_camera_damping(&mut view, factor) {
+            let screen_now = world_anchor * view.zoom + view.offset;
+            max_drift = max_drift.max(screen_now.distance(anchor));
+            max_step_jump = max_step_jump.max(screen_now.distance(prev_screen));
+            prev_screen = screen_now;
+            steps += 1;
+            assert!(steps < 300, "camera damping must converge cleanly");
+        }
+
+        assert_eq!(view.offset, view.target_offset);
+        assert_eq!(view.zoom, view.target_zoom);
+        assert!(
+            max_drift < 0.05,
+            "anchor drifted by {max_drift}px during far-from-origin zoom"
+        );
+        assert!(
+            max_step_jump < 0.05,
+            "anchor jumped by {max_step_jump}px on final zoom snap"
+        );
     }
 }

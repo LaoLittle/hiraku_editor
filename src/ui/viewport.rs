@@ -37,6 +37,7 @@ use hiraku_engine::{
 use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip};
 use crate::theme::colors;
+use crate::ui::start_screen::AppViewMode;
 
 #[derive(Resource, Default)]
 pub struct ViewportPlaybackState {
@@ -83,11 +84,18 @@ struct DeadlineWakeThread {
 /// (`WinitSettings::desktop_app`) so timed script `delay().await()` and fade transitions wake
 /// on time instead of stalling on a black frame until the user moves the mouse.
 fn schedule_runtime_redraw_deadline(
+    view_mode: Option<Res<AppViewMode>>,
     deadlines: Option<ResMut<RuntimeRedrawDeadline>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
     mut wake_thread: Local<Option<DeadlineWakeThread>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    if view_mode.as_deref() == Some(&AppViewMode::Hub) {
+        if let Some(mut deadlines) = deadlines {
+            let _ = deadlines.take();
+        }
+        return;
+    }
     let Some(mut deadlines) = deadlines else {
         return;
     };
@@ -519,6 +527,7 @@ fn apply_editor_pause_to_scene_clock(
 }
 
 fn forward_focused_keyboard_to_hiraku(
+    view_mode: Option<Res<AppViewMode>>,
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
     editable: Query<(), With<EditableText>>,
@@ -526,6 +535,10 @@ fn forward_focused_keyboard_to_hiraku(
     mut actions: MessageWriter<HirakuActionInput>,
     mut was_ff_held: Local<bool>,
 ) {
+    if view_mode.as_deref() == Some(&AppViewMode::Hub) {
+        playback.focused = false;
+        return;
+    }
     // If an editor text field gained focus, immediately unfocus the Game Viewport.
     if focus.get().is_some_and(|e| editable.contains(e)) {
         playback.focused = false;
