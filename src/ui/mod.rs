@@ -1,7 +1,9 @@
+pub mod autocomplete;
 pub mod command_list;
 pub mod inspector;
 pub mod log_window;
 pub mod node_graph;
+pub mod quick_jump;
 pub mod start_screen;
 pub mod toolbar;
 pub mod viewport;

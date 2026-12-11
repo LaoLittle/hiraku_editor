@@ -26,7 +26,7 @@ use hiraku_engine::{
 };
 
 use crate::icons::{self, Icon};
-use crate::layout::{EditorLayoutState, Tooltip};
+use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard};
 use crate::model::{EditorProject, LayoutPreset};
 use crate::theme::colors;
 use crate::ui::node_graph::{GraphCanvasView, GraphViewport};
@@ -57,18 +57,28 @@ struct RuntimeFeedbackTracker {
     last_diag_count: usize,
 }
 
+/// Requests launching or restarting live preview, automatically using `temp/preview_stage/`
+/// when unsaved in-memory edits exist so `project/` is never modified before explicit Save.
+#[derive(Message, Clone, Debug)]
+pub struct PreviewLaunchRequest {
+    pub script_path: Option<String>,
+}
+
 pub struct ToolbarPlugin;
 
 impl Plugin for ToolbarPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<RuntimeFeedbackTracker>().add_systems(
-            Update,
-            (
-                handle_editor_shortcuts,
-                sync_runtime_feedback,
-                sync_toolbar_labels,
-            ),
-        );
+        app.add_message::<PreviewLaunchRequest>()
+            .init_resource::<RuntimeFeedbackTracker>()
+            .add_systems(
+                Update,
+                (
+                    handle_preview_launch_requests,
+                    handle_editor_shortcuts,
+                    sync_runtime_feedback,
+                    sync_toolbar_labels,
+                ),
+            );
     }
 }
 
@@ -283,9 +293,15 @@ pub fn toolbar_scene() -> impl Scene {
 
 fn on_back_to_hub_clicked(
     _: On<Activate>,
+    project: Res<EditorProject>,
+    mut guard: ResMut<UnsavedLeaveGuard>,
     mut return_hub: MessageWriter<ReturnToHubRequest>,
 ) {
-    return_hub.write(ReturnToHubRequest);
+    if project.has_unsaved_changes() {
+        guard.pending_return_to_hub = true;
+    } else {
+        return_hub.write(ReturnToHubRequest);
+    }
 }
 
 fn on_open_project_clicked(
@@ -339,6 +355,48 @@ fn on_step_clicked(
     actions.write(HirakuActionInput(HirakuAction::NextDialogue));
 }
 
+fn launch_preview_with_drafts(
+    project: &mut EditorProject,
+    playback: &mut ViewportPlaybackState,
+    control: &mut MessageWriter<RuntimeControl>,
+    target_script: Option<String>,
+) {
+    playback.paused = false;
+    if project.has_dirty_documents() {
+        let overlay = project.build_vfs_overlay();
+        control.write(RuntimeControl::RestartWithOverlay {
+            overlay,
+            entry_script: target_script.clone(),
+        });
+        if let Some(path) = target_script {
+            project.log_info(format!("Previewing unsaved draft {path}..."));
+        } else {
+            project.log_info("Previewing unsaved project drafts...");
+        }
+    } else if let Some(path) = target_script {
+        control.write(RuntimeControl::PlayScript { path: path.clone() });
+        project.log_info(format!("Running {path}..."));
+    } else {
+        control.write(RuntimeControl::RestartSavedProject);
+        project.log_info("Restarting saved project...");
+    }
+}
+
+fn handle_preview_launch_requests(
+    mut requests: MessageReader<PreviewLaunchRequest>,
+    mut project: ResMut<EditorProject>,
+    mut playback: ResMut<ViewportPlaybackState>,
+    mut control: MessageWriter<RuntimeControl>,
+) {
+    let mut latest = None;
+    for req in requests.read() {
+        latest = Some(req.clone());
+    }
+    if let Some(req) = latest {
+        launch_preview_with_drafts(&mut project, &mut playback, &mut control, req.script_path);
+    }
+}
+
 fn on_run_active_script_clicked(
     _: On<Activate>,
     mut playback: ResMut<ViewportPlaybackState>,
@@ -358,12 +416,7 @@ fn on_run_active_script_clicked(
         project.bump();
         return;
     }
-    if project.has_dirty_documents() {
-        let _ = project.save_all_dirty();
-    }
-    playback.paused = false;
-    control.write(RuntimeControl::PlayScript { path: path.clone() });
-    project.log_info(format!("Running {path}..."));
+    launch_preview_with_drafts(&mut project, &mut playback, &mut control, Some(path));
 }
 
 fn on_restart_clicked(
@@ -372,12 +425,7 @@ fn on_restart_clicked(
     mut project: ResMut<EditorProject>,
     mut control: MessageWriter<RuntimeControl>,
 ) {
-    if project.has_dirty_documents() {
-        let _ = project.save_all_dirty();
-    }
-    playback.paused = false;
-    control.write(RuntimeControl::RestartSavedProject);
-    project.log_info("Restarting saved project...");
+    launch_preview_with_drafts(&mut project, &mut playback, &mut control, None);
 }
 
 fn on_undo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
@@ -461,6 +509,7 @@ fn handle_editor_shortcuts(
     editable: Query<(), With<EditableText>>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     layout: Res<EditorLayoutState>,
+    mut playback: ResMut<ViewportPlaybackState>,
     mut project: ResMut<EditorProject>,
     mut control: MessageWriter<RuntimeControl>,
 ) {
@@ -489,11 +538,7 @@ fn handle_editor_shortcuts(
     }
 
     if keys.just_pressed(KeyCode::F5) {
-        if project.has_dirty_documents() {
-            let _ = project.save_all_dirty();
-        }
-        control.write(RuntimeControl::RestartSavedProject);
-        project.log_info("Restarting saved project...");
+        launch_preview_with_drafts(&mut project, &mut playback, &mut control, None);
         return;
     }
 
@@ -522,6 +567,21 @@ fn handle_editor_shortcuts(
 
     if cmd && keys.just_pressed(KeyCode::KeyD) {
         project.duplicate_selected_command();
+        return;
+    }
+
+    if cmd && keys.just_pressed(KeyCode::Slash) {
+        project.toggle_comment_selected_command();
+        return;
+    }
+
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    if alt && keys.just_pressed(KeyCode::ArrowUp) {
+        project.move_selected_command(-1);
+        return;
+    }
+    if alt && keys.just_pressed(KeyCode::ArrowDown) {
+        project.move_selected_command(1);
         return;
     }
 
@@ -604,7 +664,7 @@ fn sync_toolbar_labels(
     mut q_save_dot: Query<&mut BackgroundColor, (With<SaveDirtyDot>, Without<LogStatusDot>)>,
     mut q_log_dot: Query<&mut BackgroundColor, (With<LogStatusDot>, Without<SaveDirtyDot>)>,
 ) {
-    let dirty = project.has_dirty_documents();
+    let dirty = project.has_unsaved_changes();
     if let Ok(mut text) = q_title.single_mut() {
         let suffix = if dirty { " *" } else { "" };
         let desired = format!("{}{suffix}", project.name);

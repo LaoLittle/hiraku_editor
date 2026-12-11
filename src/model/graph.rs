@@ -10,9 +10,49 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use bevy::math::Vec2;
-use hiraku_script::ast::{BinaryOp, Expr, ExprKind, Stmt};
+use hiraku_script::ast::{BinaryOp, Expr, ExprKind, Program, Stmt};
+
+/// Cached per-script AST & metadata used to rebuild the Story Graph incrementally
+/// without re-parsing unchanged scripts across large projects.
+#[derive(Clone)]
+pub struct CachedScriptAnalysis {
+    pub is_story_script: bool,
+    pub description: String,
+    pub has_links: bool,
+    pub program: Option<Arc<Program>>,
+}
+
+impl CachedScriptAnalysis {
+    pub fn from_source(path: &str, source: &str) -> Self {
+        let is_story_script = path.ends_with(".hks")
+            && !hiraku_ui::is_ui_source_path(path)
+            && !is_library_module(source);
+        if !is_story_script {
+            return Self {
+                is_story_script: false,
+                description: String::new(),
+                has_links: false,
+                program: None,
+            };
+        }
+        let has_links = source.contains("story.goto") || source.contains("story.call");
+        let needs_ast = has_links || source.contains("while");
+        let program = if needs_ast {
+            hiraku_script::parse_program(source).ok().map(Arc::new)
+        } else {
+            None
+        };
+        Self {
+            is_story_script: true,
+            description: leading_description(source),
+            has_links,
+            program,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BasicBlockKind {
@@ -59,6 +99,8 @@ const PORTAL_INDEGREE_THRESHOLD: usize = 4;
 pub struct GraphPortData {
     pub port_index: usize,
     pub source_script: String,
+    /// 1-based line number of the originating `story.goto` / `story.call` statement (`0` if synthetic).
+    pub source_line: usize,
     pub target_script: String,
     pub target_node_id: String,
     pub target_label: String,
@@ -66,6 +108,8 @@ pub struct GraphPortData {
     /// Intermediate `story.call(...)` targets folded into this option's primary exit.
     pub via_calls: Vec<String>,
     pub is_call: bool,
+    /// True when the `story.goto("")` / `story.call("")` target is currently empty/unconnected.
+    pub is_unconnected: bool,
     /// True when this edge is part of a folded sequential `story.call` playlist chain
     /// (e.g. `entry ⇢ adv01 ⇢ adv02 ⇢ ...`) and should remain visible by default.
     pub is_sequence_chain: bool,
@@ -157,6 +201,7 @@ struct ExtractedLink {
     condition: Option<String>,
     via_calls: Vec<String>,
     is_call: bool,
+    source_line: usize,
 }
 
 /// Returns true when a `.hks` file begins with a `module <name>` declaration (library module,
@@ -179,22 +224,46 @@ pub fn build_story_graph(
     startup_script: &str,
     preserved_positions: &BTreeMap<String, Vec2>,
 ) -> StoryGraph {
-    // Include only playable story scripts (exclude `.ui.hks` and `module` library scripts).
-    let story_paths: Vec<String> = documents
+    let cache: BTreeMap<String, CachedScriptAnalysis> = documents
         .iter()
-        .filter(|(p, src)| {
-            p.ends_with(".hks") && !hiraku_ui::is_ui_source_path(p) && !is_library_module(src)
-        })
+        .map(|(p, src)| (p.clone(), CachedScriptAnalysis::from_source(p, src)))
+        .collect();
+    build_story_graph_cached(
+        |p| documents.get(p).map(String::as_str),
+        &cache,
+        startup_script,
+        preserved_positions,
+    )
+    .0
+}
+
+/// Incremental Story Flow Graph builder using pre-parsed per-script `CachedScriptAnalysis`.
+///
+/// Computes `may_return` once from cached ASTs, extracts transitions without re-parsing,
+/// and skips full Sugiyama auto-layout whenever preserved node positions already cover the graph.
+pub fn build_story_graph_cached<'a>(
+    source_for: impl Fn(&str) -> Option<&'a str>,
+    cache: &BTreeMap<String, CachedScriptAnalysis>,
+    startup_script: &str,
+    preserved_positions: &BTreeMap<String, Vec2>,
+) -> (StoryGraph, BTreeMap<String, bool>) {
+    // Include only playable story scripts (exclude `.ui.hks` and `module` library scripts).
+    let story_paths: Vec<String> = cache
+        .iter()
+        .filter(|(_, entry)| entry.is_story_script)
         .map(|(p, _)| p.clone())
         .collect();
 
-    // 1. Compute interprocedural may-return reachability and extract AST transitions up front
-    //    so Folder cards can order their inline script previews in CFG execution order.
-    let may_return = compute_script_may_return(documents);
+    // 1. Compute interprocedural may-return reachability once from cached ASTs and extract
+    //    AST transitions so Folder cards can order inline script previews in CFG order.
+    let may_return = compute_script_may_return_cached(cache);
     let mut raw_links_by_script: BTreeMap<String, Vec<ExtractedLink>> = BTreeMap::new();
     for path in &story_paths {
-        let src = documents.get(path).map(String::as_str).unwrap_or("");
-        let links = extract_script_links(path, src, &may_return);
+        let links = if let (Some(src), Some(entry)) = (source_for(path), cache.get(path)) {
+            extract_script_links_cached(path, src, entry, &may_return)
+        } else {
+            Vec::new()
+        };
         raw_links_by_script.insert(path.clone(), links);
     }
 
@@ -229,11 +298,14 @@ pub fn build_story_graph(
     for path in &standalone_scripts {
         let node_id = format!("script:{path}");
         script_to_node.insert(path.clone(), node_id.clone());
-        let src = documents.get(path).map(String::as_str).unwrap_or("");
+        let description = cache
+            .get(path)
+            .map(|e| e.description.clone())
+            .unwrap_or_default();
         nodes.push(GraphNodeData {
             id: node_id,
             title: display_script_name(path),
-            description: leading_description(src),
+            description,
             kind: GraphNodeKind::Script { path: path.clone() },
             position: Vec2::ZERO,
             outgoing_ports: Vec::new(),
@@ -330,31 +402,38 @@ pub fn build_story_graph(
             GraphNodeKind::Folder { scripts, .. } => scripts.clone(),
             GraphNodeKind::Block { script_path, .. } => vec![script_path.clone()],
         };
-        let mut seen_dedup: BTreeSet<(String, String, Option<String>, bool)> = BTreeSet::new();
+        let mut seen_dedup: BTreeSet<(String, String, Option<String>, bool, usize)> = BTreeSet::new();
 
         for script_path in &member_scripts {
             if let Some(links) = raw_links_by_script.get(script_path) {
                 for link in links {
-                    let target_node_id = script_to_node
-                        .get(&link.target_script)
-                        .cloned()
-                        .unwrap_or_else(|| format!("missing:{}", link.target_script));
+                    let is_unconnected = link.target_script.trim().is_empty();
+                    let target_node_id = if is_unconnected {
+                        String::new()
+                    } else {
+                        script_to_node
+                            .get(&link.target_script)
+                            .cloned()
+                            .unwrap_or_else(|| format!("missing:{}", link.target_script))
+                    };
                     // Skip internal edges within the same folder container so folder cards stay clean.
-                    if target_node_id == node.id {
+                    if !is_unconnected && target_node_id == node.id {
                         continue;
                     }
                     // For Folder nodes, collapse duplicate cross-folder links to the same target
                     // across member scripts into a single clean port instead of repeating N times.
-                    let dedup_source = if is_folder {
+                    let dedup_source = if is_folder && !is_unconnected {
                         String::new()
                     } else {
                         script_path.clone()
                     };
+                    let dedup_line = if is_unconnected { link.source_line } else { 0 };
                     let dedup_key = (
                         dedup_source,
                         link.target_script.clone(),
                         link.condition.clone(),
                         link.is_call,
+                        dedup_line,
                     );
                     if !seen_dedup.insert(dedup_key) {
                         continue;
@@ -362,23 +441,34 @@ pub fn build_story_graph(
 
                     let port_index = node.outgoing_ports.len();
                     let conditional = link.condition.is_some();
-                    let is_entry_target = entry_targets.contains(&link.target_script)
-                        || portal_target_nodes.contains(&target_node_id);
+                    let is_entry_target = !is_unconnected
+                        && (entry_targets.contains(&link.target_script)
+                            || portal_target_nodes.contains(&target_node_id));
+                    let target_label = if is_unconnected {
+                        "(unconnected)".to_string()
+                    } else {
+                        compact_target_label(&link.target_script)
+                    };
                     node.outgoing_ports.push(GraphPortData {
                         port_index,
                         source_script: script_path.clone(),
+                        source_line: link.source_line,
                         target_script: link.target_script.clone(),
                         target_node_id: target_node_id.clone(),
-                        target_label: compact_target_label(&link.target_script),
+                        target_label,
                         condition_summary: link.condition.clone(),
                         via_calls: link.via_calls.clone(),
                         is_call: link.is_call,
+                        is_unconnected,
                         is_sequence_chain: false,
                         conditional,
                         is_entry_target,
                     });
 
-                    if !is_entry_target && script_to_node.contains_key(&link.target_script) {
+                    if !is_unconnected
+                        && !is_entry_target
+                        && script_to_node.contains_key(&link.target_script)
+                    {
                         edges.push(GraphEdge {
                             id: edges.len(),
                             source_node_id: node.id.clone(),
@@ -402,16 +492,46 @@ pub fn build_story_graph(
         groups: Vec::new(),
     };
 
-    compute_auto_layout(&mut graph, startup_script);
-
-    // Reapply user-dragged positions for existing nodes.
-    for node in &mut graph.nodes {
+    let mut positioned_count = 0usize;
+    let mut unpositioned_indices: Vec<usize> = Vec::new();
+    let mut max_existing_x = 0.0_f32;
+    let mut anchor_y = 60.0_f32;
+    for (idx, node) in graph.nodes.iter_mut().enumerate() {
         if let Some(&pos) = preserved_positions.get(&node.id) {
             node.position = pos;
+            positioned_count += 1;
+            if pos.x >= max_existing_x {
+                max_existing_x = pos.x;
+                anchor_y = pos.y;
+            }
+        } else {
+            unpositioned_indices.push(idx);
         }
     }
 
-    graph
+    if unpositioned_indices.is_empty() {
+        // Every node already has a preserved coordinate: skip global auto-layout completely.
+    } else if positioned_count == 0
+        || (unpositioned_indices.len() > 3 && unpositioned_indices.len() > positioned_count)
+    {
+        compute_auto_layout(&mut graph, startup_script);
+        for node in &mut graph.nodes {
+            if let Some(&pos) = preserved_positions.get(&node.id) {
+                node.position = pos;
+            }
+        }
+    } else {
+        // Place newly added unpositioned nodes cleanly beside the right edge without re-running
+        // global Sugiyama layout across the entire graph.
+        for (slot, idx) in unpositioned_indices.into_iter().enumerate() {
+            graph.nodes[idx].position = Vec2::new(
+                max_existing_x + 310.0,
+                anchor_y + (slot as f32) * 160.0,
+            );
+        }
+    }
+
+    (graph, may_return)
 }
 
 /// Builds a Level-2 drill-down Story Graph for a single route folder (e.g. `Home > RouteA`),
@@ -424,14 +544,36 @@ pub fn build_folder_subgraph(
     startup_script: &str,
     may_return: &BTreeMap<String, bool>,
 ) -> StoryGraph {
-    let mut member_scripts: Vec<String> = documents
-        .keys()
-        .filter(|p| {
-            p.ends_with(".hks")
-                && !hiraku_ui::is_ui_source_path(p)
-                && nested_story_folder(p).as_deref() == Some(folder)
+    let cache: BTreeMap<String, CachedScriptAnalysis> = documents
+        .iter()
+        .filter(|(p, _)| nested_story_folder(p).as_deref() == Some(folder))
+        .map(|(p, src)| (p.clone(), CachedScriptAnalysis::from_source(p, src)))
+        .collect();
+    build_folder_subgraph_cached(
+        |p| documents.get(p).map(String::as_str),
+        &cache,
+        folder,
+        startup_script,
+        may_return,
+        None,
+    )
+}
+
+/// Incremental Level-2 drill-down Story Graph builder using pre-parsed `CachedScriptAnalysis`.
+pub fn build_folder_subgraph_cached<'a>(
+    source_for: impl Fn(&str) -> Option<&'a str>,
+    cache: &BTreeMap<String, CachedScriptAnalysis>,
+    folder: &str,
+    startup_script: &str,
+    may_return: &BTreeMap<String, bool>,
+    preserved_positions: Option<&BTreeMap<String, Vec2>>,
+) -> StoryGraph {
+    let mut member_scripts: Vec<String> = cache
+        .iter()
+        .filter(|(p, entry)| {
+            entry.is_story_script && nested_story_folder(p).as_deref() == Some(folder)
         })
-        .cloned()
+        .map(|(p, _)| p.clone())
         .collect();
     member_scripts.sort();
 
@@ -442,23 +584,30 @@ pub fn build_folder_subgraph(
         let node_id = format!("script:{path}");
         script_to_node.insert(path.clone(), node_id.clone());
         script_to_idx.insert(path.clone(), nodes.len());
-        let src = documents.get(path).map(String::as_str).unwrap_or("");
+        let description = cache
+            .get(path)
+            .map(|e| e.description.clone())
+            .unwrap_or_default();
         nodes.push(GraphNodeData {
             id: node_id,
             title: display_script_name(path),
-            description: leading_description(src),
+            description,
             kind: GraphNodeKind::Script { path: path.clone() },
             position: Vec2::ZERO,
             outgoing_ports: Vec::new(),
         });
     }
 
-    // Extract reachable links per member script once so we can fold sequential `story.call` runs
-    // cleanly before creating edges.
+    // Extract reachable links per member script once from cached ASTs so we can fold sequential
+    // `story.call` runs cleanly before creating edges.
     let mut links_by_script: BTreeMap<String, Vec<ExtractedLink>> = BTreeMap::new();
     for path in &member_scripts {
-        let src = documents.get(path).map(String::as_str).unwrap_or("");
-        links_by_script.insert(path.clone(), extract_script_links(path, src, may_return));
+        let links = if let (Some(src), Some(entry)) = (source_for(path), cache.get(path)) {
+            extract_script_links_cached(path, src, entry, may_return)
+        } else {
+            Vec::new()
+        };
+        links_by_script.insert(path.clone(), links);
     }
 
     // Option A: Fold consecutive unconditional in-folder `story.call(S1); story.call(S2); ...`
@@ -547,33 +696,47 @@ pub fn build_folder_subgraph(
             {
                 continue;
             }
+            let is_unconnected = link.target_script.trim().is_empty();
+            let dedup_line = if is_unconnected { link.source_line } else { 0 };
             let dedup_key = (
                 link.target_script.clone(),
                 link.condition.clone(),
                 link.is_call,
+                dedup_line,
             );
             if !seen.insert(dedup_key) {
                 continue;
             }
-            let in_folder = script_to_node.contains_key(&link.target_script);
-            let target_node_id = script_to_node
-                .get(&link.target_script)
-                .cloned()
-                .unwrap_or_else(|| format!("external:{}", link.target_script));
+            let in_folder = !is_unconnected && script_to_node.contains_key(&link.target_script);
+            let target_node_id = if is_unconnected {
+                String::new()
+            } else {
+                script_to_node
+                    .get(&link.target_script)
+                    .cloned()
+                    .unwrap_or_else(|| format!("external:{}", link.target_script))
+            };
             let port_index = node.outgoing_ports.len();
             let conditional = link.condition.is_some();
             // External cross-folder targets display as compact `goto <target>` badges (ghost chips)
-            // without drawing broken wires across levels.
-            let is_entry_target = !in_folder || link.target_script == startup_script;
+            // without drawing broken wires across levels. Unconnected ports stay full draggable rows!
+            let is_entry_target = !is_unconnected && (!in_folder || link.target_script == startup_script);
+            let target_label = if is_unconnected {
+                "(unconnected)".to_string()
+            } else {
+                compact_target_label(&link.target_script)
+            };
             node.outgoing_ports.push(GraphPortData {
                 port_index,
                 source_script: path.clone(),
+                source_line: link.source_line,
                 target_script: link.target_script.clone(),
                 target_node_id: target_node_id.clone(),
-                target_label: compact_target_label(&link.target_script),
+                target_label,
                 condition_summary: link.condition.clone(),
                 via_calls: link.via_calls.clone(),
                 is_call: link.is_call,
+                is_unconnected,
                 is_sequence_chain: false,
                 conditional,
                 is_entry_target,
@@ -606,12 +769,14 @@ pub fn build_folder_subgraph(
         node.outgoing_ports.push(GraphPortData {
             port_index,
             source_script: hop.from_script,
+            source_line: 0,
             target_script: hop.to_script.clone(),
             target_node_id: target_node_id.clone(),
             target_label: compact_target_label(&hop.to_script),
             condition_summary: Some(hop.step_label),
             via_calls: Vec::new(),
             is_call: true,
+            is_unconnected: false,
             is_sequence_chain: true,
             conditional: false,
             is_entry_target: false,
@@ -653,6 +818,43 @@ pub fn build_folder_subgraph(
         script_to_node,
         groups: Vec::new(),
     };
+    if let Some(preserved) = preserved_positions {
+        let mut positioned_count = 0usize;
+        let mut unpositioned: Vec<usize> = Vec::new();
+        let mut max_x = 0.0_f32;
+        let mut anchor_y = 60.0_f32;
+        for (idx, node) in graph.nodes.iter_mut().enumerate() {
+            if let Some(&pos) = preserved.get(&node.id) {
+                node.position = pos;
+                positioned_count += 1;
+                if pos.x >= max_x {
+                    max_x = pos.x;
+                    anchor_y = pos.y;
+                }
+            } else {
+                unpositioned.push(idx);
+            }
+        }
+        if unpositioned.is_empty() {
+            return graph;
+        }
+        if positioned_count > 0
+            && (unpositioned.len() <= 3 || unpositioned.len() <= positioned_count)
+        {
+            for (slot, idx) in unpositioned.into_iter().enumerate() {
+                graph.nodes[idx].position =
+                    Vec2::new(max_x + 310.0, anchor_y + (slot as f32) * 160.0);
+            }
+            return graph;
+        }
+        compute_auto_layout(&mut graph, root_script);
+        for node in &mut graph.nodes {
+            if let Some(&pos) = preserved.get(&node.id) {
+                node.position = pos;
+            }
+        }
+        return graph;
+    }
     compute_auto_layout(&mut graph, root_script);
     graph
 }
@@ -826,12 +1028,14 @@ impl<'a> ScriptCfgBuilder<'a> {
             .push(GraphPortData {
                 port_index,
                 source_script: self.script_path.to_string(),
+                source_line: 0,
                 target_script: target_node_id.clone(),
                 target_node_id: target_node_id.clone(),
                 target_label: exit.label,
                 condition_summary: exit.condition,
                 via_calls: Vec::new(),
                 is_call: exit.is_call,
+                is_unconnected: false,
                 is_sequence_chain: false,
                 conditional: exit.conditional,
                 is_entry_target: false,
@@ -872,12 +1076,14 @@ impl<'a> ScriptCfgBuilder<'a> {
         self.nodes[node_idx].outgoing_ports.push(GraphPortData {
             port_index,
             source_script: self.script_path.to_string(),
+            source_line: 0,
             target_script: target_script.clone(),
             target_node_id: format!("external:{target_script}"),
             target_label: label,
             condition_summary: condition,
             via_calls: Vec::new(),
             is_call,
+            is_unconnected: target_script.trim().is_empty(),
             is_sequence_chain: false,
             conditional: false,
             is_entry_target: true,
@@ -1539,18 +1745,26 @@ impl BlockOutcome {
 /// Therefore a script has `may_return == false` iff EVERY static control-flow path through
 /// that script diverges via `story.goto(...)` (or via calling another non-returning script).
 pub fn compute_script_may_return(documents: &BTreeMap<String, String>) -> BTreeMap<String, bool> {
-    let mut may_return: BTreeMap<String, bool> = BTreeMap::new();
-    let mut parsed_nav_scripts: Vec<(String, hiraku_script::ast::Program)> = Vec::new();
+    let cache: BTreeMap<String, CachedScriptAnalysis> = documents
+        .iter()
+        .map(|(p, src)| (p.clone(), CachedScriptAnalysis::from_source(p, src)))
+        .collect();
+    compute_script_may_return_cached(&cache)
+}
 
-    for (path, src) in documents {
-        if !path.ends_with(".hks") || hiraku_ui::is_ui_source_path(path) || is_library_module(src) {
+pub fn compute_script_may_return_cached(
+    cache: &BTreeMap<String, CachedScriptAnalysis>,
+) -> BTreeMap<String, bool> {
+    let mut may_return: BTreeMap<String, bool> = BTreeMap::new();
+    let mut parsed_nav_scripts: Vec<(&str, &Program)> = Vec::new();
+
+    for (path, entry) in cache {
+        if !entry.is_story_script {
             continue;
         }
         may_return.insert(path.clone(), true);
-        if (src.contains("story.goto") || src.contains("story.call") || src.contains("while"))
-            && let Ok(program) = hiraku_script::parse_program(src)
-        {
-            parsed_nav_scripts.push((path.clone(), program));
+        if let Some(program) = entry.program.as_deref() {
+            parsed_nav_scripts.push((path.as_str(), program));
         }
     }
 
@@ -1559,8 +1773,8 @@ pub fn compute_script_may_return(documents: &BTreeMap<String, String>) -> BTreeM
         for (path, program) in &parsed_nav_scripts {
             let outcome = analyze_stmts_outcome(path, &program.statements, &may_return);
             let next_val = outcome.can_fallthrough || outcome.can_return;
-            if may_return.get(path).copied() != Some(next_val) {
-                may_return.insert(path.clone(), next_val);
+            if may_return.get(*path).copied() != Some(next_val) {
+                may_return.insert((*path).to_string(), next_val);
                 changed = true;
             }
         }
@@ -1662,11 +1876,19 @@ fn analyze_expr_outcome(
         } => {
             let name = expr_callee_name(callee);
             if name == "story.goto" {
-                return BlockOutcome::DIVERGE;
+                let is_unconnected = arguments.first().is_some_and(|a| {
+                    matches!(&a.value.kind, ExprKind::String { value, .. } if value.trim().is_empty())
+                });
+                return if is_unconnected {
+                    BlockOutcome::NORMAL
+                } else {
+                    BlockOutcome::DIVERGE
+                };
             }
             if name == "story.call"
                 && let Some(first) = arguments.first()
                 && let ExprKind::String { value, .. } = &first.value.kind
+                && !value.trim().is_empty()
             {
                 let target = resolve_relative_script(script_path, value);
                 if may_return.get(&target) == Some(&false) {
@@ -1965,15 +2187,16 @@ fn order_folder_scripts_by_cfg(
         .collect()
 }
 
-fn extract_script_links(
+fn extract_script_links_cached(
     script_path: &str,
     source: &str,
+    entry: &CachedScriptAnalysis,
     may_return: &BTreeMap<String, bool>,
 ) -> Vec<ExtractedLink> {
-    if !source.contains("story.goto") && !source.contains("story.call") {
+    if !entry.has_links {
         return Vec::new();
     }
-    let Ok(program) = hiraku_script::parse_program(source) else {
+    let Some(program) = entry.program.as_deref() else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2130,17 +2353,24 @@ fn walk_expr_links(
                 if let Some(first) = arguments.first()
                     && let ExprKind::String { value, .. } = &first.value.kind
                 {
-                    let resolved = resolve_relative_script(script_path, value);
+                    let resolved = if value.trim().is_empty() {
+                        String::new()
+                    } else {
+                        resolve_relative_script(script_path, value)
+                    };
                     let condition = if conditions.is_empty() {
                         None
                     } else {
                         Some(conditions.join(" & "))
                     };
+                    let start = expr.span.start.min(source.len());
+                    let source_line = source[..start].bytes().filter(|&b| b == b'\n').count() + 1;
                     out.push(ExtractedLink {
                         target_script: resolved,
                         condition,
                         via_calls: Vec::new(),
                         is_call: name == "story.call",
+                        source_line,
                     });
                 }
             } else if name == "option" {

@@ -27,10 +27,12 @@ use crate::layout::{EditorLayoutPlugin, EditorLayoutState};
 use crate::model::{EditorProject, HubConfig, ProjectStructure, scaffold_new_project};
 use crate::theme::editor_theme;
 use crate::ui::{
+    autocomplete::AutocompletePlugin,
     command_list::CommandListPlugin,
     inspector::InspectorPlugin,
     log_window::LogWindowPlugin,
     node_graph::StoryGraphPlugin,
+    quick_jump::QuickJumpPlugin,
     start_screen::{AppViewMode, HubState, StartScreenPlugin},
     toolbar::ToolbarPlugin,
     viewport::{ViewportPlaybackState, ViewportPlugin},
@@ -175,6 +177,8 @@ pub fn build_editor_app_with_script(
         StartScreenPlugin,
         ToolbarPlugin,
         LogWindowPlugin,
+        AutocompletePlugin,
+        QuickJumpPlugin,
         CommandListPlugin,
         ViewportPlugin,
         StoryGraphPlugin,

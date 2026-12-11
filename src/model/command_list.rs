@@ -161,12 +161,13 @@ pub enum NewCommandPreset {
     If,
     Wait,
     Navigate,
+    Call,
     Variable,
     Comment,
 }
 
 impl NewCommandPreset {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Dialogue,
         Self::Background,
         Self::Character,
@@ -175,6 +176,7 @@ impl NewCommandPreset {
         Self::If,
         Self::Wait,
         Self::Navigate,
+        Self::Call,
         Self::Variable,
         Self::Comment,
     ];
@@ -189,6 +191,7 @@ impl NewCommandPreset {
             Self::If => "If Branch",
             Self::Wait => "Wait / Delay",
             Self::Navigate => "Goto Script",
+            Self::Call => "Call Script",
             Self::Variable => "Variable",
             Self::Comment => "Comment",
         }
@@ -205,7 +208,8 @@ impl NewCommandPreset {
             }
             Self::If => "if flag {\n    \"Narrator\": \"Condition matched.\"\n}",
             Self::Wait => "delay().time(500ms).await()",
-            Self::Navigate => "story.goto(\"entry.hks\")",
+            Self::Navigate => "story.goto(\"\")",
+            Self::Call => "story.call(\"\")",
             Self::Variable => "let flag = true",
             Self::Comment => "// Note",
         }
@@ -1027,13 +1031,18 @@ fn collect_expr_stmt(
                 let has_advanced_chain =
                     chain.len() > 1 || root_args.len() > 2 || target_opt.is_none();
                 let verb = if is_call { "call" } else { "goto" };
+                let summary_target = if target.trim().is_empty() {
+                    "(unconnected)"
+                } else {
+                    target.as_str()
+                };
                 out.push(CommandItem {
                     id: 0,
                     indent,
                     kind: CommandKind::Navigate,
                     span,
                     line: line_idx.line_at(expr.span.start),
-                    summary: format!("{verb} {target}"),
+                    summary: format!("{verb} {summary_target}"),
                     raw_source: raw.clone(),
                     fields: if has_advanced_chain {
                         CommandFields::Raw { code: raw }

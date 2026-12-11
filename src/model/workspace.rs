@@ -16,9 +16,10 @@
 //! └── build/                # Exported HDP / packaged outputs (gitignored)
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::math::Vec2;
@@ -77,6 +78,203 @@ impl ProjectStructure {
 
     pub fn workspace_session_path(&self) -> PathBuf {
         self.temp_dir.join(WORKSPACE_SESSION_FILE)
+    }
+
+    pub fn drafts_dir(&self) -> PathBuf {
+        self.temp_dir.join("drafts")
+    }
+}
+
+/// Snapshot of unsaved in-memory edits persisted asynchronously under `temp/drafts/`
+/// for crash recovery while keeping `project/` untouched until explicit user save.
+#[derive(Clone, Debug, Default)]
+pub struct DraftSnapshot {
+    pub saved_at: u64,
+    pub dirty_files: BTreeMap<String, String>,
+    pub pending_deletes: BTreeSet<String>,
+    pub project_metadata: Option<ProjectMetadata>,
+}
+
+impl DraftSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.dirty_files.is_empty()
+            && self.pending_deletes.is_empty()
+            && self.project_metadata.is_none()
+    }
+
+    pub fn change_count(&self) -> usize {
+        self.dirty_files.len()
+            + self.pending_deletes.len()
+            + usize::from(self.project_metadata.is_some())
+    }
+}
+
+/// Writes `bytes` to `path` atomically via a sibling `.tmp` file + rename.
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("draft")
+    ));
+    fs::write(&tmp, bytes).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("Failed renaming {}: {e}", path.display()))
+}
+
+/// Persists a `DraftSnapshot` atomically under `<temp>/drafts/`.
+pub fn save_draft_snapshot(drafts_dir: &Path, snapshot: &DraftSnapshot) -> Result<(), String> {
+    if snapshot.is_empty() {
+        clear_draft_snapshot(drafts_dir);
+        return Ok(());
+    }
+    let files_root = drafts_dir.join("files");
+    fs::create_dir_all(&files_root)
+        .map_err(|e| format!("Failed creating {}: {e}", files_root.display()))?;
+
+    // Write each dirty script atomically into `temp/drafts/files/<rel>`.
+    for (rel, source) in &snapshot.dirty_files {
+        let target = files_root.join(rel);
+        write_file_atomic(&target, source.as_bytes())?;
+    }
+
+    // Write unsaved `project.hson` metadata draft if present.
+    let meta_draft_path = drafts_dir.join(PROJECT_MANIFEST_FILE);
+    if let Some(meta) = &snapshot.project_metadata {
+        save_project_metadata(&meta_draft_path, meta)?;
+    } else if meta_draft_path.is_file() {
+        let _ = fs::remove_file(&meta_draft_path);
+    }
+
+    // Write manifest last so a partial write never produces a corrupt recovery point.
+    let mut out = String::new();
+    out.push_str(".{\n");
+    out.push_str(&format!("    savedAt: {},\n", snapshot.saved_at));
+    out.push_str(&format!(
+        "    hasProjectMetadata: {},\n",
+        snapshot.project_metadata.is_some()
+    ));
+    out.push_str("    dirtyFiles: [\n");
+    for rel in snapshot.dirty_files.keys() {
+        out.push_str(&format!("        \"{}\",\n", escape_hson_str(rel)));
+    }
+    out.push_str("    ],\n");
+    out.push_str("    pendingDeletes: [\n");
+    for rel in &snapshot.pending_deletes {
+        out.push_str(&format!("        \"{}\",\n", escape_hson_str(rel)));
+    }
+    out.push_str("    ],\n");
+    out.push_str("}\n");
+    write_file_atomic(&drafts_dir.join("manifest.hson"), out.as_bytes())
+}
+
+/// Loads any crash-recovery `DraftSnapshot` left under `<temp>/drafts/`.
+pub fn load_draft_snapshot(drafts_dir: &Path) -> Option<DraftSnapshot> {
+    let manifest_path = drafts_dir.join("manifest.hson");
+    let raw = fs::read_to_string(&manifest_path).ok()?;
+    let HsonValue::Map(map) = hson::parse(&raw).ok()? else {
+        return None;
+    };
+    let saved_at = map.get("savedAt").and_then(hson_as_u64).unwrap_or(0);
+    let files_root = drafts_dir.join("files");
+    let mut dirty_files = BTreeMap::new();
+    if let Some(HsonValue::Array(arr)) = map.get("dirtyFiles") {
+        for item in arr {
+            if let Some(rel) = hson_as_nonempty_str(item)
+                && let Ok(src) = fs::read_to_string(files_root.join(&rel))
+            {
+                dirty_files.insert(rel, src);
+            }
+        }
+    }
+    let mut pending_deletes = BTreeSet::new();
+    if let Some(HsonValue::Array(arr)) = map.get("pendingDeletes") {
+        for item in arr {
+            if let Some(rel) = hson_as_nonempty_str(item) {
+                pending_deletes.insert(rel);
+            }
+        }
+    }
+    let has_meta = matches!(map.get("hasProjectMetadata"), Some(HsonValue::Bool(true)));
+    let project_metadata = if has_meta {
+        load_project_metadata(&drafts_dir.join(PROJECT_MANIFEST_FILE))
+    } else {
+        None
+    };
+    let snap = DraftSnapshot {
+        saved_at,
+        dirty_files,
+        pending_deletes,
+        project_metadata,
+    };
+    (!snap.is_empty()).then_some(snap)
+}
+
+/// Clears all temporary draft files once the user saves or discards drafts.
+pub fn clear_draft_snapshot(drafts_dir: &Path) {
+    if drafts_dir.exists() {
+        let _ = fs::remove_dir_all(drafts_dir);
+    }
+}
+
+pub enum AsyncDraftJob {
+    Write {
+        drafts_dir: PathBuf,
+        snapshot: DraftSnapshot,
+    },
+    Clear {
+        drafts_dir: PathBuf,
+    },
+}
+
+/// Non-blocking background thread handling all debounced `temp/drafts/` disk I/O off the UI thread.
+pub struct AsyncDraftWorker {
+    tx: Sender<AsyncDraftJob>,
+}
+
+impl Default for AsyncDraftWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncDraftWorker {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<AsyncDraftJob>();
+        let _ = std::thread::Builder::new()
+            .name("hiraku-draft-autosave".to_string())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    // Drain queued jobs so rapid bursts only write the latest snapshot.
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    match job {
+                        AsyncDraftJob::Write {
+                            drafts_dir,
+                            snapshot,
+                        } => {
+                            let _ = save_draft_snapshot(&drafts_dir, &snapshot);
+                        }
+                        AsyncDraftJob::Clear { drafts_dir } => {
+                            clear_draft_snapshot(&drafts_dir);
+                        }
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    pub fn enqueue_write(&self, drafts_dir: PathBuf, snapshot: DraftSnapshot) {
+        let _ = self.tx.send(AsyncDraftJob::Write {
+            drafts_dir,
+            snapshot,
+        });
+    }
+
+    pub fn enqueue_clear(&self, drafts_dir: PathBuf) {
+        let _ = self.tx.send(AsyncDraftJob::Clear { drafts_dir });
     }
 }
 

@@ -30,6 +30,7 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{CommandFields, EditorProject, NewCommandPreset};
 use crate::theme::{colors, command_accent};
+use crate::ui::autocomplete::AutocompleteContext;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -1153,6 +1154,21 @@ fn rebuild_inspector_on_change(
     }
 }
 
+fn infer_autocomplete_context(label: &str) -> Option<AutocompleteContext> {
+    match label {
+        "Text" | "Prompt" | "Summary" => Some(AutocompleteContext::RichText),
+        "Speaker" => Some(AutocompleteContext::Speaker),
+        "Asset ID" => Some(AutocompleteContext::Background),
+        "Character" => Some(AutocompleteContext::Character),
+        "Track ID" => Some(AutocompleteContext::Audio),
+        "Target Path" => Some(AutocompleteContext::ScriptTarget),
+        "Condition" | "Expression" | "Value" | "Target" | "HKS Source" | "Enable When" => {
+            Some(AutocompleteContext::HksCode)
+        }
+        _ => None,
+    }
+}
+
 fn spawn_text_field(
     commands: &mut Commands,
     parent: Entity,
@@ -1162,6 +1178,7 @@ fn spawn_text_field(
 ) {
     let label_str = label.to_string();
     let init_val = initial.to_string();
+    let ac_ctx = infer_autocomplete_context(label);
     let assigned = !initial.trim().is_empty();
     let label_color = if assigned {
         colors::TEXT_PRIMARY
@@ -1173,6 +1190,36 @@ fn spawn_text_field(
     } else {
         colors::FIELD_UNASSIGNED_BORDER
     };
+    let input_entity = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInput
+            binding
+            InitialFieldValue({init_val})
+            InheritableFont {
+                font: fonts::MONO,
+                font_size: size::COMPACT_FONT,
+            }
+            on(on_field_text_changed)
+        })
+        .id();
+    if let Some(ctx) = ac_ctx {
+        commands.entity(input_entity).insert(ctx);
+    }
+    let container_entity = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInputContainer
+            Node {
+                flex_grow: 1.0,
+                min_width: px(0),
+                min_height: px(25),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BorderColor::all(box_border)
+        })
+        .id();
+    commands.entity(container_entity).add_child(input_entity);
+
     let row = commands
         .spawn_scene(bsn! {
             Node {
@@ -1196,29 +1243,10 @@ fn spawn_text_field(
                     }
                     TextColor({label_color})
                 ]
-                --
-                @FeathersTextInputContainer
-                Node {
-                    flex_grow: 1.0,
-                    min_width: px(0),
-                    min_height: px(25),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BorderColor::all(box_border)
-                Children [
-                    @FeathersTextInput
-                    binding
-                    InitialFieldValue({init_val})
-                    InheritableFont {
-                        font: fonts::MONO,
-                        font_size: size::COMPACT_FONT,
-                    }
-                    on(on_field_text_changed)
-                ]
             ]
         })
         .id();
+    commands.entity(row).add_child(container_entity);
     commands.entity(parent).add_child(row);
 }
 

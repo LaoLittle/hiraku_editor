@@ -15,7 +15,7 @@ use bevy::{
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
 
-use hiraku_engine::runtime_control::{RuntimeControl, RuntimeControlStatus};
+use hiraku_engine::runtime_control::RuntimeControlStatus;
 
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
@@ -24,6 +24,7 @@ use crate::model::{
     graph::display_script_name,
 };
 use crate::theme::{colors, command_accent};
+use crate::ui::toolbar::PreviewLaunchRequest;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct ScriptTabBarContainer;
@@ -237,6 +238,8 @@ pub fn command_list_panel_scene() -> impl Scene {
                     --
                     @preset_button(Icon::ArrowRight, "Insert Goto", NewCommandPreset::Navigate)
                     --
+                    @preset_button(Icon::CornerDownRight, "Insert Call", NewCommandPreset::Call)
+                    --
                     @preset_button(Icon::Hash, "Insert Comment", NewCommandPreset::Comment)
                 ]
                 --
@@ -384,7 +387,7 @@ fn on_command_row_press(
     time: Res<Time>,
     mut sync: ResMut<CommandListSyncState>,
     mut project: ResMut<EditorProject>,
-    mut control: MessageWriter<RuntimeControl>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -401,11 +404,9 @@ fn on_command_row_press(
             if let Some(path) = project.active_tab.clone()
                 && !hiraku_ui::is_ui_source_path(&path)
             {
-                if project.has_dirty_documents() {
-                    let _ = project.save_all_dirty();
-                }
-                control.write(RuntimeControl::PlayScript { path: path.clone() });
-                project.log_info(format!("Playing {path}..."));
+                preview_req.write(PreviewLaunchRequest {
+                    script_path: Some(path),
+                });
             }
         } else {
             sync.last_row_click = Some((row.command_index, now));

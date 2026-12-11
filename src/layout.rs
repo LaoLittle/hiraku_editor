@@ -8,7 +8,11 @@ use bevy::{
     camera::visibility::RenderLayers,
     feathers::{
         constants::{fonts, size},
-        controls::{FeathersDialog, FeathersFloatingDialog, FeathersMenuPopup},
+        controls::{
+            ButtonVariant, FeathersButton, FeathersDialog, FeathersFloatingDialog,
+            FeathersMenuPopup,
+        },
+        display::caption,
         theme::ThemeBackgroundColor,
         tokens,
     },
@@ -16,15 +20,16 @@ use bevy::{
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
     text::{FontSource, FontSourceTemplate},
+    ui_widgets::Activate,
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
 
-use crate::icons::LucideIconGlyph;
-use crate::model::{EditorProject, LayoutPreset};
+use crate::icons::{self, Icon, LucideIconGlyph};
+use crate::model::{AsyncDraftWorker, EditorProject, LayoutPreset};
 use crate::theme::colors;
 use crate::ui::{
-    command_list, inspector, log_window, node_graph,
-    start_screen::{self, AppViewMode, HubRootNode},
+    autocomplete, command_list, inspector, log_window, node_graph, quick_jump,
+    start_screen::{self, AppViewMode, HubRootNode, ReturnToHubRequest},
     toolbar, viewport,
 };
 
@@ -91,11 +96,35 @@ struct FloatingTooltipOverlay;
 #[derive(Component, Default, Clone, Copy)]
 struct FloatingTooltipLabel;
 
+#[derive(Component, Default, Clone, Copy)]
+struct DraftRecoveryBanner;
+
+#[derive(Component, Default, Clone, Copy)]
+struct DraftRecoveryLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct UnsavedLeaveModal;
+
+#[derive(Component, Default, Clone, Copy)]
+struct UnsavedLeaveSummary;
+
+/// Background non-blocking worker writing debounced `temp/drafts/` snapshots off the UI thread.
+#[derive(Resource, Default)]
+pub struct DraftAutosaveWorkerRes(pub AsyncDraftWorker);
+
+/// Tracks whether the user attempted to leave the Workbench with unsaved changes.
+#[derive(Resource, Default)]
+pub struct UnsavedLeaveGuard {
+    pub pending_return_to_hub: bool,
+}
+
 pub struct EditorLayoutPlugin;
 
 impl Plugin for EditorLayoutPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EditorLayoutState>()
+            .init_resource::<DraftAutosaveWorkerRes>()
+            .init_resource::<UnsavedLeaveGuard>()
             .add_systems(Startup, setup_editor_shell)
             .add_systems(
                 Update,
@@ -106,6 +135,9 @@ impl Plugin for EditorLayoutPlugin {
                     handle_split_handle_drag,
                     apply_layout_dimensions,
                     persist_editor_metadata_debounced,
+                    tick_async_draft_autosave,
+                    sync_draft_recovery_banner,
+                    sync_unsaved_leave_modal,
                     update_hover_tooltip,
                 ),
             );
@@ -157,6 +189,60 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
             WorkbenchRootNode
             Children [
                 @toolbar::toolbar_scene()
+                --
+                // Non-blocking crash-recovery banner when `temp/drafts/` contains unsaved changes
+                Node {
+                    width: percent(100),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::axes(px(12), px(6)),
+                    border: UiRect::bottom(px(1)),
+                    column_gap: px(10),
+                }
+                DraftRecoveryBanner
+                BackgroundColor({Color::srgba(0.22, 0.17, 0.08, 0.96)})
+                BorderColor::all(colors::PAUSE_AMBER.with_alpha(0.55))
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(8),
+                    }
+                    Children [
+                        @{icons::icon(Icon::History, 14.0, colors::PAUSE_AMBER)}
+                        --
+                        Text("Recovered unsaved drafts from temp/")
+                        DraftRecoveryLabel
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                    ]
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                    }
+                    Children [
+                        @FeathersButton {
+                            @caption: bsn! { @caption("Restore Drafts") },
+                            @variant: ButtonVariant::Primary,
+                        }
+                        on(on_restore_drafts_clicked)
+                        --
+                        @FeathersButton {
+                            @caption: bsn! { @caption("Discard") },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        on(on_discard_drafts_clicked)
+                    ]
+                ]
                 --
                 // Main 3-column workbench area
                 Node {
@@ -249,6 +335,83 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                 ]
                 --
                 @log_window::log_window_overlay_scene()
+                --
+                @autocomplete::autocomplete_overlay_scene()
+                --
+                @quick_jump::quick_jump_and_rename_overlays_scene()
+                --
+                // Unsaved changes guard modal when leaving Workbench with dirty memory buffers
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: percent(100),
+                    height: percent(100),
+                    display: Display::None,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                }
+                ZIndex(110)
+                UnsavedLeaveModal
+                BackgroundColor({Color::srgba(0.03, 0.035, 0.045, 0.68)})
+                Pickable::default()
+                Children [
+                    Node {
+                        width: px(400),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::all(px(18)),
+                        row_gap: px(12),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(10)),
+                    }
+                    BackgroundColor({colors::PANEL_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        Text("Unsaved Changes")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(15.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        --
+                        Text("You have unsaved edits in memory (backed up in temp/drafts/).")
+                        UnsavedLeaveSummary
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        --
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::FlexEnd,
+                            column_gap: px(8),
+                            margin: UiRect::top(px(4)),
+                        }
+                        Children [
+                            @FeathersButton {
+                                @caption: bsn! { @caption("Cancel") },
+                                @variant: ButtonVariant::Plain,
+                            }
+                            on(on_leave_cancel_clicked)
+                            --
+                            @FeathersButton {
+                                @caption: bsn! { @caption("Discard & Leave") },
+                                @variant: ButtonVariant::Normal,
+                            }
+                            on(on_leave_discard_clicked)
+                            --
+                            @FeathersButton {
+                                @caption: bsn! { @caption("Save & Leave") },
+                                @variant: ButtonVariant::Primary,
+                            }
+                            on(on_leave_save_clicked)
+                        ]
+                    ]
+                ]
             ]
             --
             // Global hover tooltip for icon-only controls (shared across Hub & Workbench)
@@ -496,7 +659,7 @@ fn persist_editor_metadata_debounced(
         *dirty_since = None;
         return;
     }
-    if !project.metadata_dirty && !project.session_dirty {
+    if !project.session_dirty {
         *dirty_since = None;
         return;
     }
@@ -508,12 +671,163 @@ fn persist_editor_metadata_debounced(
     }
     let start = *dirty_since.get_or_insert(now);
     if now - start >= 0.35 {
-        project.persist_metadata_and_session(
+        project.persist_session_only(
             layout.left_width,
             layout.right_width,
             layout.viewport_ratio,
         );
         *dirty_since = None;
+    }
+}
+
+/// Debounces unsaved in-memory edits by 2.0 seconds and ships a lightweight snapshot to the
+/// background `AsyncDraftWorker` thread to write atomically into `temp/drafts/` (zero UI-thread I/O).
+fn tick_async_draft_autosave(
+    view_mode: Res<AppViewMode>,
+    time: Res<Time>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    project: Res<EditorProject>,
+    worker: Res<DraftAutosaveWorkerRes>,
+    mut last_seen_rev: Local<u64>,
+    mut last_flushed_rev: Local<u64>,
+    mut dirty_since: Local<Option<f32>>,
+) {
+    if *view_mode != AppViewMode::Workbench {
+        *dirty_since = None;
+        return;
+    }
+    let rev = project.draft_revision;
+    let now = time.elapsed_secs();
+    if rev != *last_seen_rev {
+        *last_seen_rev = rev;
+        *dirty_since = Some(now);
+    }
+    if *last_flushed_rev == rev {
+        *dirty_since = None;
+        return;
+    }
+    if mouse_buttons.pressed(MouseButton::Left) {
+        *dirty_since = Some(now);
+        return;
+    }
+    let start = *dirty_since.get_or_insert(now);
+    if now - start >= 2.0 {
+        let drafts_dir = project.structure.drafts_dir();
+        if project.has_unsaved_changes() {
+            let snapshot = project.build_draft_snapshot();
+            worker.0.enqueue_write(drafts_dir, snapshot);
+        } else {
+            worker.0.enqueue_clear(drafts_dir);
+        }
+        *last_flushed_rev = rev;
+        *dirty_since = None;
+    }
+}
+
+fn on_restore_drafts_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.apply_recovered_drafts();
+}
+
+fn on_discard_drafts_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.discard_recovered_drafts();
+}
+
+fn sync_draft_recovery_banner(
+    project: Res<EditorProject>,
+    mut q_banner: Query<&mut Node, With<DraftRecoveryBanner>>,
+    mut q_label: Query<&mut Text, With<DraftRecoveryLabel>>,
+) {
+    let Ok(mut style) = q_banner.single_mut() else {
+        return;
+    };
+    if let Some(snap) = &project.pending_recovery_drafts {
+        if style.display != Display::Flex {
+            style.display = Display::Flex;
+        }
+        if let Ok(mut label) = q_label.single_mut() {
+            let count = snap.change_count();
+            let desired = format!(
+                "Recovered {count} unsaved change(s) from temp/drafts/ — restore them or discard?"
+            );
+            if label.0 != desired {
+                label.0 = desired;
+            }
+        }
+    } else if style.display != Display::None {
+        style.display = Display::None;
+    }
+}
+
+fn on_leave_cancel_clicked(_: On<Activate>, mut guard: ResMut<UnsavedLeaveGuard>) {
+    guard.pending_return_to_hub = false;
+}
+
+fn on_leave_discard_clicked(
+    _: On<Activate>,
+    mut guard: ResMut<UnsavedLeaveGuard>,
+    mut project: ResMut<EditorProject>,
+    worker: Res<DraftAutosaveWorkerRes>,
+    mut return_hub: MessageWriter<ReturnToHubRequest>,
+) {
+    guard.pending_return_to_hub = false;
+    worker.0.enqueue_clear(project.structure.drafts_dir());
+    project.pending_deletes.clear();
+    project.metadata_dirty = false;
+    for doc in project.documents.values_mut() {
+        doc.dirty = false;
+    }
+    return_hub.write(ReturnToHubRequest);
+}
+
+fn on_leave_save_clicked(
+    _: On<Activate>,
+    layout: Res<EditorLayoutState>,
+    mut guard: ResMut<UnsavedLeaveGuard>,
+    mut project: ResMut<EditorProject>,
+    mut return_hub: MessageWriter<ReturnToHubRequest>,
+) {
+    if let Err(err) = project.save_all_dirty() {
+        project.log_error(err);
+        project.bump();
+        guard.pending_return_to_hub = false;
+        return;
+    }
+    project.persist_metadata_and_session(
+        layout.left_width,
+        layout.right_width,
+        layout.viewport_ratio,
+    );
+    guard.pending_return_to_hub = false;
+    return_hub.write(ReturnToHubRequest);
+}
+
+fn sync_unsaved_leave_modal(
+    guard: Res<UnsavedLeaveGuard>,
+    project: Res<EditorProject>,
+    mut q_modal: Query<&mut Node, With<UnsavedLeaveModal>>,
+    mut q_summary: Query<&mut Text, With<UnsavedLeaveSummary>>,
+) {
+    let Ok(mut style) = q_modal.single_mut() else {
+        return;
+    };
+    let desired = if guard.pending_return_to_hub {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if style.display != desired {
+        style.display = desired;
+    }
+    if guard.pending_return_to_hub
+        && let Ok(mut text) = q_summary.single_mut()
+    {
+        let n = project.unsaved_change_count();
+        let next = format!(
+            "You have {n} unsaved change(s) in memory. Save them into project/ before returning to Projects?"
+        );
+        if text.0 != next {
+            text.0 = next;
+        }
     }
 }
 

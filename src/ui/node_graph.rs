@@ -25,16 +25,21 @@ use bevy::{
     ui_widgets::Activate,
     window::{RequestRedraw, SystemCursorIcon},
 };
-use hiraku_engine::runtime_control::{RuntimeControl, RuntimeControlStatus};
+use hiraku_engine::runtime_control::RuntimeControlStatus;
 
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
     BasicBlockKind, EditorProject, GraphGroupKind, GraphNodeData, GraphNodeKind, GraphScope,
     StoryGraph,
-    graph::{build_folder_subgraph, build_script_cfg_graph, display_script_name, nested_story_folder},
+    graph::{
+        build_folder_subgraph_cached, build_script_cfg_graph, display_script_name,
+        nested_story_folder,
+    },
 };
 use crate::theme::{color_to_linear_vec4, colors};
+use crate::ui::quick_jump::RenameModalState;
+use crate::ui::toolbar::PreviewLaunchRequest;
 use crate::ui::viewport::ViewportPlaybackState;
 
 const MIN_ZOOM: f32 = 0.15;
@@ -146,6 +151,18 @@ impl UiMaterial for GraphGridMaterial {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct WireDragState {
+    pub source_script: String,
+    pub source_node_id: String,
+    pub source_port_index: usize,
+    pub source_line: usize,
+    pub is_call: bool,
+    pub start_screen_logical: Vec2,
+    pub cursor_screen_logical: Vec2,
+    pub hovered_target: Option<(String, String)>,
+}
+
 #[derive(Resource, Clone, Debug)]
 pub struct GraphCanvasView {
     pub offset: Vec2,
@@ -163,6 +180,8 @@ pub struct GraphCanvasView {
     pub hovered_portal_edge: Option<usize>,
     pub hovered_portal_channel: Option<(String, String)>,
     pub expanded_portal_target: Option<(String, String)>,
+    pub wire_drag: Option<WireDragState>,
+    pub multi_selected_nodes: std::collections::BTreeSet<String>,
 }
 
 impl Default for GraphCanvasView {
@@ -185,6 +204,8 @@ impl Default for GraphCanvasView {
             hovered_portal_edge: None,
             hovered_portal_channel: None,
             expanded_portal_target: None,
+            wire_drag: None,
+            multi_selected_nodes: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -211,6 +232,14 @@ pub struct GraphWirePortalLayer;
 struct GraphGroupFrameView {
     extra_nesting_levels: usize,
     member_node_ids: Vec<String>,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+struct GraphGroupBadge;
+
+#[derive(Component, Clone, Copy, Default)]
+struct GraphGroupLabel {
+    base_size: f32,
 }
 
 #[derive(Component, Default, Clone, Copy)]
@@ -298,6 +327,28 @@ struct GraphInputPortAnchor {
     script_path: Option<String>,
 }
 
+#[derive(Component, Clone, Default)]
+struct GraphPortDragHandle {
+    source_script: String,
+    source_node_id: String,
+    port_index: usize,
+    source_line: usize,
+    is_call: bool,
+    base_border: Color,
+}
+
+#[derive(Component, Clone, Default)]
+struct GraphPortRowMeta {
+    source_script: String,
+    source_node_id: String,
+    port_index: usize,
+    source_line: usize,
+    target_script: String,
+    target_node_id: String,
+    is_call: bool,
+    is_unconnected: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WireRole {
     Full,
@@ -305,6 +356,7 @@ enum WireRole {
     PortalSourceStub,
     PortalTargetStub,
     RerouteTrunk,
+    DragPreview,
 }
 
 #[derive(Component, Clone)]
@@ -386,6 +438,19 @@ enum ContextMenuTarget {
     FolderNode {
         folder: String,
     },
+    ConnectNewScript {
+        source_script: String,
+        source_line: usize,
+        is_call: bool,
+    },
+    PortEdge {
+        source_script: String,
+        source_line: usize,
+        target_script: String,
+        target_node_id: String,
+        is_call: bool,
+        is_unconnected: bool,
+    },
 }
 
 #[derive(Resource, Default)]
@@ -429,10 +494,39 @@ enum GraphContextAction {
     OpenScript(String),
     InspectScriptCfg(String),
     RunScript(String),
+    RenameScript(String),
     DeleteScript(String),
     OpenFolder(String),
     NewScriptInFolder(String),
+    RenameFolder(String),
     DeleteFolder(String),
+    CreateAndBindPort {
+        source: String,
+        source_line: usize,
+    },
+    SwitchWireKind {
+        source: String,
+        source_line: usize,
+        target: String,
+        from_is_call: bool,
+    },
+    UnlinkWire {
+        source: String,
+        source_line: usize,
+    },
+    DeleteWireStatement {
+        source: String,
+        source_line: usize,
+        target: String,
+        is_call: bool,
+    },
+    JumpToWireSource {
+        source: String,
+        source_line: usize,
+        target: String,
+        is_call: bool,
+    },
+    FocusTargetNode(String),
 }
 
 #[derive(Resource, Default)]
@@ -919,6 +1013,7 @@ fn on_viewport_press(
             menu.close();
             view.expanded_portal_target = None;
             view.hovered_portal_channel = None;
+            view.multi_selected_nodes.clear();
             view.panning = true;
         }
         PointerButton::Secondary => {
@@ -954,6 +1049,7 @@ fn cursor_graph_positions(
 fn on_node_card_press(
     mut press: On<PointerPress>,
     cards: Query<(&GraphNodeCard, &GraphNodeAnim)>,
+    keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     time: Res<Time>,
@@ -1037,6 +1133,17 @@ fn on_node_card_press(
         view.last_click = Some((card.node_id.clone(), now));
         view.dragging_node = Some(card.node_id.clone());
         view.panning = false;
+        let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        if shift_held {
+            if let Some(prev) = project.selected_graph_node.clone() {
+                view.multi_selected_nodes.insert(prev);
+            }
+            if !view.multi_selected_nodes.insert(card.node_id.clone()) {
+                view.multi_selected_nodes.remove(&card.node_id);
+            }
+        } else if !view.multi_selected_nodes.contains(&card.node_id) {
+            view.multi_selected_nodes.clear();
+        }
         if let Some((start_line, _end_line)) = card.block_line_range {
             if let Some(script_path) = &card.primary_script {
                 project.jump_to_script_line(script_path, start_line);
@@ -1448,11 +1555,16 @@ fn handle_graph_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
     editable: Query<(), With<EditableText>>,
+    q_vp: Query<&ComputedNode, With<GraphViewport>>,
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,
     mut menu: ResMut<GraphContextMenuState>,
 ) {
     if view_mode.as_deref() == Some(&crate::ui::start_screen::AppViewMode::Hub) {
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) && view.wire_drag.is_some() {
+        view.wire_drag = None;
         return;
     }
     if keys.just_pressed(KeyCode::Escape) && menu.open {
@@ -1468,9 +1580,205 @@ fn handle_graph_shortcuts(
     if focus.get().is_some_and(|e| editable.contains(e)) {
         return;
     }
+    let no_mod = !keys.any_pressed([
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+    ]);
+    if no_mod && keys.just_pressed(KeyCode::KeyF) {
+        if let Some(sel_id) = project.selected_graph_node.as_deref() {
+            let graph = active_display_graph(&project);
+            if let Some(node) = graph.node(sel_id) {
+                let vp_size = q_vp
+                    .single()
+                    .map(|c| c.size() * c.inverse_scale_factor())
+                    .unwrap_or(Vec2::new(720.0, 340.0));
+                view.target_zoom = view.target_zoom.clamp(0.82, 1.12);
+                let center_world = node.position + Vec2::new(118.0, 64.0);
+                view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+            }
+        }
+        return;
+    }
+    if no_mod && keys.just_pressed(KeyCode::KeyA) {
+        let graph = active_display_graph(&project);
+        if !graph.nodes.is_empty() {
+            let mut min_pt = Vec2::splat(f32::MAX);
+            let mut max_pt = Vec2::splat(f32::MIN);
+            for node in &graph.nodes {
+                min_pt = min_pt.min(node.position);
+                max_pt = max_pt.max(node.position + Vec2::new(240.0, 160.0));
+            }
+            let bounds = (max_pt - min_pt).max(Vec2::splat(100.0));
+            let vp_size = q_vp
+                .single()
+                .map(|c| c.size() * c.inverse_scale_factor())
+                .unwrap_or(Vec2::new(720.0, 340.0));
+            let scale_x = (vp_size.x - 48.0) / bounds.x;
+            let scale_y = (vp_size.y - 48.0) / bounds.y;
+            view.target_zoom = scale_x.min(scale_y).clamp(MIN_ZOOM, 1.25);
+            let center_world = (min_pt + max_pt) * 0.5;
+            view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+        }
+        return;
+    }
     if keys.just_pressed(KeyCode::Escape) && project.step_up_graph_scope() {
+        view.multi_selected_nodes.clear();
         view.target_offset = Vec2::new(24.0, 48.0);
         view.target_zoom = 0.92;
+    }
+}
+
+fn on_port_drag_over(
+    over: On<PointerOver>,
+    mut q: Query<(&GraphPortDragHandle, &mut BackgroundColor, &mut BorderColor)>,
+) {
+    if let Ok((_h, mut bg, mut border)) = q.get_mut(over.event_target()) {
+        bg.0 = colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.45);
+        *border = BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER);
+    }
+}
+
+fn on_port_drag_out(
+    out: On<PointerOut>,
+    mut q: Query<(&GraphPortDragHandle, &mut BackgroundColor, &mut BorderColor)>,
+) {
+    if let Ok((h, mut bg, mut border)) = q.get_mut(out.event_target()) {
+        bg.0 = colors::GRAPH_BG;
+        *border = BorderColor::all(h.base_border);
+    }
+}
+
+fn on_port_drag_press(
+    mut press: On<PointerPress>,
+    handles: Query<&GraphPortDragHandle>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
+    mut view: ResMut<GraphCanvasView>,
+    mut menu: ResMut<GraphContextMenuState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(handle) = handles.get(press.event_target()) else {
+        return;
+    };
+    if handle.source_line == 0 {
+        return;
+    }
+    press.propagate(false);
+    menu.close();
+    view.panning = false;
+    view.dragging_node = None;
+    view.dragging_minimap = false;
+
+    let local_pos = q_vp
+        .single()
+        .ok()
+        .and_then(|(vp, tf)| {
+            let cursor = windows.single().ok()?.cursor_position()?;
+            let vp_top_left = tf.to_scale_angle_translation().2 - vp.size() * 0.5;
+            let inv = vp.inverse_scale_factor();
+            let scale = if inv > 0.0 { 1.0 / inv } else { 1.0 };
+            Some((cursor * scale - vp_top_left) * inv)
+        })
+        .unwrap_or(Vec2::ZERO);
+
+    view.wire_drag = Some(WireDragState {
+        source_script: handle.source_script.clone(),
+        source_node_id: handle.source_node_id.clone(),
+        source_port_index: handle.port_index,
+        source_line: handle.source_line,
+        is_call: handle.is_call,
+        start_screen_logical: local_pos,
+        cursor_screen_logical: local_pos,
+        hovered_target: None,
+    });
+}
+
+fn on_port_row_press(
+    mut press: On<PointerPress>,
+    rows: Query<&GraphPortRowMeta>,
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
+    mut view: ResMut<GraphCanvasView>,
+    mut project: ResMut<EditorProject>,
+    mut menu: ResMut<GraphContextMenuState>,
+) {
+    let Ok(meta) = rows.get(press.event_target()) else {
+        return;
+    };
+    press.propagate(false);
+    let alt_held = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    if press.button == PointerButton::Secondary {
+        if let Ok((vp, tf)) = q_vp.single()
+            && let Ok(win) = windows.single()
+            && let Some(cursor) = win.cursor_position()
+        {
+            let vp_top_left = tf.to_scale_angle_translation().2 - vp.size() * 0.5;
+            let inv = vp.inverse_scale_factor();
+            let scale = if inv > 0.0 { 1.0 / inv } else { 1.0 };
+            let local_pos = (cursor * scale - vp_top_left) * inv;
+            let world_pos = (local_pos - view.offset) / view.zoom.max(MIN_ZOOM);
+            menu.open_at(
+                local_pos,
+                world_pos,
+                ContextMenuTarget::PortEdge {
+                    source_script: meta.source_script.clone(),
+                    source_line: meta.source_line,
+                    target_script: meta.target_script.clone(),
+                    target_node_id: meta.target_node_id.clone(),
+                    is_call: meta.is_call,
+                    is_unconnected: meta.is_unconnected,
+                },
+            );
+        }
+    } else if press.button == PointerButton::Primary {
+        menu.close();
+        if alt_held && !meta.is_unconnected && meta.source_line > 0 {
+            project.set_connection_target_at_line(&meta.source_script, meta.source_line, None);
+            return;
+        }
+        // Pressing an unconnected port row starts dragging immediately AND selects its line.
+        if meta.is_unconnected && meta.source_line > 0 {
+            project.jump_to_script_line(&meta.source_script, meta.source_line);
+            view.panning = false;
+            view.dragging_node = None;
+            view.dragging_minimap = false;
+            let local_pos = q_vp
+                .single()
+                .ok()
+                .and_then(|(vp, tf)| {
+                    let cursor = windows.single().ok()?.cursor_position()?;
+                    let vp_top_left = tf.to_scale_angle_translation().2 - vp.size() * 0.5;
+                    let inv = vp.inverse_scale_factor();
+                    let scale = if inv > 0.0 { 1.0 / inv } else { 1.0 };
+                    Some((cursor * scale - vp_top_left) * inv)
+                })
+                .unwrap_or(Vec2::ZERO);
+            view.wire_drag = Some(WireDragState {
+                source_script: meta.source_script.clone(),
+                source_node_id: meta.source_node_id.clone(),
+                source_port_index: meta.port_index,
+                source_line: meta.source_line,
+                is_call: meta.is_call,
+                start_screen_logical: local_pos,
+                cursor_screen_logical: local_pos,
+                hovered_target: None,
+            });
+            return;
+        }
+        if meta.source_line > 0 {
+            project.jump_to_script_line(&meta.source_script, meta.source_line);
+        } else if let Some(line) =
+            project.find_connection_line(&meta.source_script, &meta.target_script, meta.is_call)
+        {
+            project.jump_to_script_line(&meta.source_script, line);
+        }
     }
 }
 
@@ -1487,7 +1795,13 @@ fn handle_graph_pan_zoom_and_node_drag(
     mut project: ResMut<EditorProject>,
     mut sync: ResMut<GraphSyncState>,
     mut menu: ResMut<GraphContextMenuState>,
-    mut q_cards: Query<(&GraphNodeCard, &mut Node, &mut GraphNodeAnim)>,
+    mut q_cards: Query<(
+        &GraphNodeCard,
+        &mut Node,
+        &mut GraphNodeAnim,
+        &ComputedNode,
+        &UiGlobalTransform,
+    )>,
 ) {
     if view_mode.as_deref() == Some(&crate::ui::start_screen::AppViewMode::Hub) {
         motion.clear();
@@ -1497,6 +1811,84 @@ fn handle_graph_pan_zoom_and_node_drag(
     let mut mouse_delta = Vec2::ZERO;
     for ev in motion.read() {
         mouse_delta += ev.delta;
+    }
+
+    // Handle active drag-to-connect wire authoring before normal pan/node drag.
+    if view.wire_drag.is_some() {
+        if let Ok((_vp_e, vp_computed, vp_tf)) = q_vp.single() {
+            let vp_size = vp_computed.size();
+            let vp_top_left = vp_tf.to_scale_angle_translation().2 - vp_size * 0.5;
+            let inv = vp_computed.inverse_scale_factor();
+            let scale = if inv > 0.0 { 1.0 / inv } else { 1.0 };
+            if let Ok(win) = windows.single()
+                && let Some(cursor_logical) = win.cursor_position()
+            {
+                let cursor_phys = cursor_logical * scale;
+                let local_logical = (cursor_phys - vp_top_left) * inv;
+                let source_node_id = view
+                    .wire_drag
+                    .as_ref()
+                    .map(|d| d.source_node_id.clone())
+                    .unwrap_or_default();
+                let mut hovered_target: Option<(String, String)> = None;
+                for (card, _, _, c_comp, c_tf) in &q_cards {
+                    if card.node_id == source_node_id {
+                        continue;
+                    }
+                    let sz = c_comp.size();
+                    if sz.x <= 1.0 || sz.y <= 1.0 {
+                        continue;
+                    }
+                    let (c_scale, _, c_center) = c_tf.to_scale_angle_translation();
+                    let half = Vec2::new(sz.x * c_scale.x.abs(), sz.y * c_scale.y.abs()) * 0.5
+                        + Vec2::splat(10.0 * scale);
+                    if (cursor_phys.x - c_center.x).abs() <= half.x
+                        && (cursor_phys.y - c_center.y).abs() <= half.y
+                    {
+                        let target_script = card
+                            .primary_script
+                            .clone()
+                            .or_else(|| card.member_scripts.first().cloned());
+                        if let Some(ts) = target_script {
+                            hovered_target = Some((card.node_id.clone(), ts));
+                            break;
+                        }
+                    }
+                }
+                if let Some(drag) = view.wire_drag.as_mut() {
+                    drag.cursor_screen_logical = local_logical;
+                    drag.hovered_target = hovered_target;
+                }
+            }
+        }
+
+        if !mouse_buttons.pressed(MouseButton::Left) {
+            if let Some(drag) = view.wire_drag.take() {
+                let world_pos = (drag.cursor_screen_logical - view.offset) / view.zoom.max(MIN_ZOOM);
+                if let Some((_, target_script)) = drag.hovered_target {
+                    if target_script != drag.source_script && drag.source_line > 0 {
+                        project.set_connection_target_at_line(
+                            &drag.source_script,
+                            drag.source_line,
+                            Some(&target_script),
+                        );
+                    }
+                } else if (drag.cursor_screen_logical - drag.start_screen_logical).length() > 28.0
+                    && drag.source_line > 0
+                {
+                    menu.open_at(
+                        drag.cursor_screen_logical,
+                        world_pos,
+                        ContextMenuTarget::ConnectNewScript {
+                            source_script: drag.source_script,
+                            source_line: drag.source_line,
+                            is_call: drag.is_call,
+                        },
+                    );
+                }
+            }
+        }
+        return;
     }
 
     if !mouse_buttons.pressed(MouseButton::Left) && !mouse_buttons.pressed(MouseButton::Middle) {
@@ -1522,20 +1914,27 @@ fn handle_graph_pan_zoom_and_node_drag(
         if mouse_delta != Vec2::ZERO {
             menu.close();
             let world_delta = mouse_delta / view.zoom.max(MIN_ZOOM);
-            let mut updated_pos = None;
-            for (card, mut style, mut anim) in &mut q_cards {
-                if card.node_id == node_id {
+            let group_drag = view.multi_selected_nodes.contains(&node_id)
+                && view.multi_selected_nodes.len() > 1;
+            let mut moved: Vec<(String, Vec2)> = Vec::new();
+            for (card, mut style, mut anim, _, _) in &mut q_cards {
+                let should_move = if group_drag {
+                    view.multi_selected_nodes.contains(&card.node_id)
+                } else {
+                    card.node_id == node_id
+                };
+                if should_move {
                     let new_pos = anim.current + world_delta;
                     anim.current = new_pos;
                     anim.target = new_pos;
                     style.left = px(new_pos.x);
                     style.top = px(new_pos.y);
-                    updated_pos = Some(new_pos);
+                    moved.push((card.node_id.clone(), new_pos));
                 }
             }
-            if let Some(new_pos) = updated_pos {
-                project.set_node_position(node_id.clone(), new_pos);
-                sync.last_rendered_positions.insert(node_id.clone(), new_pos);
+            for (moved_id, new_pos) in moved {
+                project.set_node_position(moved_id.clone(), new_pos);
+                sync.last_rendered_positions.insert(moved_id, new_pos);
                 sync.pending_camera_sync = sync.pending_camera_sync.max(1);
             }
         }
@@ -1971,20 +2370,14 @@ fn animate_playing_node_pulse(
 fn active_display_graph(project: &EditorProject) -> StoryGraph {
     let mut graph = match &project.graph_scope {
         GraphScope::Root => project.graph.clone(),
-        GraphScope::Folder(folder) => {
-            let docs: std::collections::BTreeMap<String, String> = project
-                .documents
-                .iter()
-                .filter(|(k, _)| nested_story_folder(k).as_deref() == Some(folder.as_str()))
-                .map(|(k, v)| (k.clone(), v.source.clone()))
-                .collect();
-            build_folder_subgraph(
-                &docs,
-                folder,
-                &project.startup_script,
-                &project.script_may_return,
-            )
-        }
+        GraphScope::Folder(folder) => build_folder_subgraph_cached(
+            |p| project.documents.get(p).map(|d| d.source.as_str()),
+            &project.graph_cache,
+            folder,
+            &project.startup_script,
+            &project.script_may_return,
+            project.positions_for_scope(&project.graph_scope),
+        ),
         GraphScope::Script(path) => {
             let src = project
                 .documents
@@ -2273,9 +2666,18 @@ fn rebuild_graph_ui_on_change(
                     }
                     BackgroundColor({Color::srgba(0.09, 0.115, 0.14, 0.86)})
                     BorderColor::all(accent.with_alpha(0.45))
+                    GraphGroupBadge
                     Pickable::IGNORE
                     Children [
-                        @{icons::icon(Icon::Repeat, 11.0, accent)}
+                        Text({String::from(Icon::Repeat.unicode())})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(icons::LUCIDE_FONT),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({accent})
+                        icons::LucideIconGlyph
+                        GraphGroupLabel { base_size: 11.0 }
+                        Pickable::IGNORE
                         --
                         Text({title_text})
                         TextFont {
@@ -2283,6 +2685,7 @@ fn rebuild_graph_ui_on_change(
                             font_size: FontSize::Px(10.5),
                         }
                         TextColor({accent})
+                        GraphGroupLabel { base_size: 10.5 }
                         Pickable::IGNORE
                     ]
                 ]
@@ -2656,6 +3059,36 @@ fn rebuild_graph_ui_on_change(
         commands.entity(portal_layer_entity).add_child(reroute_dot);
     }
 
+    // 2c. Always spawn one reusable live GPU preview wire for interactive drag-to-connect authoring.
+    let preview_mat = wire_materials.add(ConnectionMaterial::default());
+    let preview_wire = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                width: px(2),
+                height: px(2),
+                ..default()
+            },
+            Visibility::Hidden,
+            MaterialNode(preview_mat),
+            Pickable::IGNORE,
+            GraphWireView {
+                edge_key: usize::MAX - 1,
+                role: WireRole::DragPreview,
+                source_node_id: String::new(),
+                source_port_index: 0,
+                target_node_id: String::new(),
+                target_script: String::new(),
+                conditional: false,
+                is_call: false,
+                was_truncated: false,
+            },
+        ))
+        .id();
+    commands.entity(wire_layer_entity).add_child(preview_wire);
+
     // 2b. In Level-3 Script CFG, spawn fading outward exit rays for blocks that jump/call external scripts.
     if in_script_scope {
         let mut exit_key = usize::MAX / 2;
@@ -2841,6 +3274,7 @@ fn spawn_breadcrumb_sep(commands: &mut Commands) -> Entity {
 /// Command List <-> Basic Block and Runtime Line -> Basic Block sync in Level-3 Script CFG!
 fn sync_graph_selection_and_playing_styles(
     project: Res<EditorProject>,
+    view: Res<GraphCanvasView>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     mut sync: ResMut<GraphSyncState>,
     mut q_cards: Query<(&mut GraphNodeCard, &mut Node, &mut BorderColor)>,
@@ -2870,6 +3304,7 @@ fn sync_graph_selection_and_playing_styles(
     let cmd_changed = sync.last_selected_cmd != project.selected_command;
     if !node_changed
         && !cmd_changed
+        && !view.is_changed()
         && sync.last_active_tab == project.active_tab
         && sync.last_runtime_script.as_deref() == runtime_script
         && sync.last_runtime_line == effective_rt_line
@@ -2947,7 +3382,8 @@ fn sync_graph_selection_and_playing_styles(
     let mut playing_node_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut selected_node_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (mut card, mut style, mut border) in &mut q_cards {
-        let is_selected = effective_script_sel_id == Some(card.node_id.as_str());
+        let is_selected = effective_script_sel_id == Some(card.node_id.as_str())
+            || view.multi_selected_nodes.contains(&card.node_id);
         let is_playing = if in_script_scope {
             active_rt_block_id.as_deref() == Some(card.node_id.as_str())
         } else {
@@ -3223,6 +3659,10 @@ fn spawn_graph_node_card(
                     @{icons::icon(header_icon, 13.0, header_icon_color)}
                     --
                     Text({title})
+                    Node {
+                        flex_grow: 1.0,
+                        min_width: px(0),
+                    }
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::BOLD),
                         font_size: FontSize::Px(13.0),
@@ -3401,8 +3841,10 @@ fn spawn_graph_node_card(
         let has_via = !via_text.is_empty();
 
         // Render entry/portal hubs AND collapsed `story.call` ports as clickable compact badges.
-        // Sequential call-chain hops (`port.is_sequence_chain`) always keep their live output port dot.
-        if port.is_entry_target || (port.is_call && !port.is_sequence_chain && !show_call_wires) {
+        // Unconnected ports & sequential call-chain hops ALWAYS keep their live draggable output port dot.
+        if !port.is_unconnected
+            && (port.is_entry_target || (port.is_call && !port.is_sequence_chain && !show_call_wires))
+        {
             if rendered_collapsed_badges >= MAX_COLLAPSED_BADGES {
                 hidden_collapsed_badges += 1;
                 continue;
@@ -3536,20 +3978,64 @@ fn spawn_graph_node_card(
             continue;
         }
 
-        let dot_color = if port.is_call {
+        let dot_color = if port.is_unconnected {
+            if port.is_call {
+                colors::CALL_CYAN
+            } else {
+                colors::PAUSE_AMBER
+            }
+        } else if port.is_call {
             colors::CALL_CYAN
         } else if port.conditional {
             colors::PLAY_GREEN
         } else {
             colors::TEXT_MUTED
         };
-        let target_text = if port.is_sequence_chain {
+        let target_text = if port.is_unconnected {
+            if port.is_call {
+                "call (drag to connect)".to_string()
+            } else {
+                "-> (drag to connect)".to_string()
+            }
+        } else if port.is_sequence_chain {
             format!("-> {}", port.target_label)
         } else if port.is_call {
             format!("call {}", port.target_label)
         } else {
             format!("-> {}", port.target_label)
         };
+        let label_color = if port.is_unconnected {
+            dot_color
+        } else {
+            colors::TEXT_PRIMARY
+        };
+        let row_bg = if port.is_unconnected {
+            dot_color.with_alpha(0.08)
+        } else {
+            colors::GRAPH_PORT_BG
+        };
+        let row_tooltip = if port.is_unconnected {
+            "Drag to target node to connect | Right-click: Port menu"
+        } else {
+            "Drag dot: Reconnect | Click: Jump to line | Right-click: Wire menu | Alt+Click: Unlink"
+        };
+        let is_unconnected = port.is_unconnected;
+        let port_index = port.port_index;
+        let source_line = port.source_line;
+        let is_call = port.is_call;
+        let row_border_px = if is_unconnected { 1.0 } else { 0.0 };
+        let row_border_color = if is_unconnected {
+            dot_color.with_alpha(0.45)
+        } else {
+            Color::NONE
+        };
+        let row_cursor = if is_unconnected {
+            SystemCursorIcon::Crosshair
+        } else {
+            SystemCursorIcon::Pointer
+        };
+        let dot_size = if is_unconnected { 11.0 } else { 10.0 };
+        let dot_radius = dot_size * 0.5;
 
         let port_row = commands
             .spawn_scene(bsn! {
@@ -3561,9 +4047,24 @@ fn spawn_graph_node_card(
                     justify_content: JustifyContent::SpaceBetween,
                     column_gap: px(6),
                     padding: UiRect::axes(px(7), px(4)),
+                    border: UiRect::all(px(row_border_px)),
                     border_radius: BorderRadius::all(px(4)),
                 }
-                BackgroundColor({colors::GRAPH_PORT_BG})
+                BackgroundColor({row_bg})
+                BorderColor::all(row_border_color)
+                GraphPortRowMeta {
+                    source_script: {port.source_script.clone()},
+                    source_node_id: {node_id.clone()},
+                    port_index: {port_index},
+                    source_line: {source_line},
+                    target_script: {port.target_script.clone()},
+                    target_node_id: {port.target_node_id.clone()},
+                    is_call: {is_call},
+                    is_unconnected: {is_unconnected},
+                }
+                Tooltip({row_tooltip})
+                EntityCursor::System({row_cursor})
+                on(on_port_row_press)
                 Children [
                     Node {
                         flex_grow: 1.0,
@@ -3573,13 +4074,15 @@ fn spawn_graph_node_card(
                         align_items: AlignItems::End,
                         row_gap: px(2),
                     }
+                    Pickable::IGNORE
                     Children [
                         Text({target_text})
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::REGULAR),
                             font_size: FontSize::Px(11.5),
                         }
-                        TextColor({colors::TEXT_PRIMARY})
+                        TextColor({label_color})
+                        Pickable::IGNORE
                         --
                         Text({cond_text})
                         Node {
@@ -3590,6 +4093,7 @@ fn spawn_graph_node_card(
                             font_size: FontSize::Px(10.0),
                         }
                         TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
                         --
                         Text({via_text})
                         Node {
@@ -3600,21 +4104,35 @@ fn spawn_graph_node_card(
                             font_size: FontSize::Px(9.5),
                         }
                         TextColor({colors::CALL_CYAN.with_alpha(0.8)})
+                        Pickable::IGNORE
                     ]
                     --
                     Node {
-                        width: px(9),
-                        height: px(9),
+                        width: px(dot_size),
+                        height: px(dot_size),
                         flex_shrink: 0.0,
-                        border: UiRect::all(px(1.5)),
-                        border_radius: BorderRadius::all(px(5)),
+                        border: UiRect::all(px(1.8)),
+                        border_radius: BorderRadius::all(px(dot_radius)),
                     }
                     BackgroundColor({colors::GRAPH_BG})
                     BorderColor::all(dot_color)
                     GraphOutputPortAnchor {
                         node_id: {node_id.clone()},
-                        port_index: {port.port_index},
+                        port_index: {port_index},
                     }
+                    GraphPortDragHandle {
+                        source_script: {port.source_script.clone()},
+                        source_node_id: {node_id.clone()},
+                        port_index: {port_index},
+                        source_line: {source_line},
+                        is_call: {is_call},
+                        base_border: {dot_color},
+                    }
+                    Tooltip("Drag to connect / reconnect this Goto/Call port")
+                    EntityCursor::System(SystemCursorIcon::Crosshair)
+                    on(on_port_drag_press)
+                    on(on_port_drag_over)
+                    on(on_port_drag_out)
                 ]
             })
             .id();
@@ -4111,6 +4629,7 @@ struct WireOverlayQueries<'w, 's> {
             Without<GraphWireView>,
             Without<PortalPillDot>,
             Without<GraphGroupFrameView>,
+            Without<GraphGroupBadge>,
             Without<GraphNodeCard>,
             Without<GraphRerouteDot>,
         ),
@@ -4118,16 +4637,22 @@ struct WireOverlayQueries<'w, 's> {
     pill_dots: Query<
         'w,
         's,
-        (&'static PortalPillDot, &'static mut BackgroundColor),
+        (&'static PortalPillDot, &'static mut Node, &'static mut BackgroundColor),
         (
             Without<GraphWirePortalPill>,
             Without<GraphWireView>,
             Without<GraphGroupFrameView>,
+            Without<GraphGroupBadge>,
             Without<GraphNodeCard>,
             Without<GraphRerouteDot>,
         ),
     >,
-    pill_texts: Query<'w, 's, (&'static PortalPillText, &'static mut Text), Without<RerouteDotText>>,
+    pill_texts: Query<
+        'w,
+        's,
+        (&'static PortalPillText, &'static mut Text, &'static mut TextFont),
+        (Without<RerouteDotText>, Without<GraphGroupLabel>),
+    >,
     reroutes: Query<
         'w,
         's,
@@ -4143,6 +4668,7 @@ struct WireOverlayQueries<'w, 's> {
             Without<GraphWirePortalPill>,
             Without<PortalPillDot>,
             Without<GraphGroupFrameView>,
+            Without<GraphGroupBadge>,
             Without<GraphNodeCard>,
         ),
     >,
@@ -4150,7 +4676,28 @@ struct WireOverlayQueries<'w, 's> {
         'w,
         's,
         (&'static RerouteDotText, &'static mut Text),
-        Without<PortalPillText>,
+        (Without<PortalPillText>, Without<GraphGroupLabel>),
+    >,
+    group_badges: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<GraphGroupBadge>,
+            Without<GraphViewport>,
+            Without<GraphWireView>,
+            Without<GraphWirePortalPill>,
+            Without<PortalPillDot>,
+            Without<GraphGroupFrameView>,
+            Without<GraphNodeCard>,
+            Without<GraphRerouteDot>,
+        ),
+    >,
+    group_labels: Query<
+        'w,
+        's,
+        (&'static GraphGroupLabel, &'static mut TextFont),
+        (Without<PortalPillText>, Without<RerouteDotText>),
     >,
 }
 
@@ -4175,6 +4722,7 @@ fn update_wire_endpoints(
             Without<GraphWirePortalPill>,
             Without<PortalPillDot>,
             Without<GraphGroupFrameView>,
+            Without<GraphGroupBadge>,
             Without<GraphNodeCard>,
             Without<GraphRerouteDot>,
         ),
@@ -4186,6 +4734,8 @@ fn update_wire_endpoints(
             Without<GraphViewport>,
             Without<GraphWireView>,
             Without<GraphWirePortalPill>,
+            Without<PortalPillDot>,
+            Without<GraphGroupBadge>,
             Without<GraphNodeCard>,
             Without<GraphRerouteDot>,
         ),
@@ -4196,7 +4746,9 @@ fn update_wire_endpoints(
             Without<GraphViewport>,
             Without<GraphWireView>,
             Without<GraphWirePortalPill>,
+            Without<PortalPillDot>,
             Without<GraphGroupFrameView>,
+            Without<GraphGroupBadge>,
             Without<GraphRerouteDot>,
         ),
     >,
@@ -4250,7 +4802,12 @@ fn update_wire_endpoints(
         }
     }
 
-    // Update non-blocking translucent loop/group backdrop frames around their member cards.
+    // Update non-blocking translucent loop/group backdrop frames around their member cards,
+    // scaling frame chrome and title badges smoothly with canvas zoom.
+    let group_ui_scale = zoom.clamp(0.42, 1.85);
+    let desired_frame_pad = UiRect::all(px((6.0 * group_ui_scale).round().max(2.0)));
+    let desired_frame_border = UiRect::all(px((1.5 * group_ui_scale).clamp(1.0, 2.5)));
+    let desired_frame_radius = BorderRadius::all(px((10.0 * group_ui_scale).round().max(4.0)));
     for (frame, mut style, mut vis) in &mut q_group_frames {
         let mut min_p = Vec2::splat(f32::INFINITY);
         let mut max_p = Vec2::splat(f32::NEG_INFINITY);
@@ -4286,17 +4843,46 @@ fn update_wire_endpoints(
         }
         let desired_left = px((f_min.x * inv).floor());
         let desired_top = px((f_min.y * inv).floor());
-        let desired_w = px(((f_max.x - f_min.x) * inv).ceil().max(40.0));
-        let desired_h = px(((f_max.y - f_min.y) * inv).ceil().max(40.0));
+        let desired_w = px(((f_max.x - f_min.x) * inv).ceil().max(40.0 * group_ui_scale));
+        let desired_h = px(((f_max.y - f_min.y) * inv).ceil().max(40.0 * group_ui_scale));
         if style.left != desired_left
             || style.top != desired_top
             || style.width != desired_w
             || style.height != desired_h
+            || style.padding != desired_frame_pad
+            || style.border != desired_frame_border
+            || style.border_radius != desired_frame_radius
         {
             style.left = desired_left;
             style.top = desired_top;
             style.width = desired_w;
             style.height = desired_h;
+            style.padding = desired_frame_pad;
+            style.border = desired_frame_border;
+            style.border_radius = desired_frame_radius;
+        }
+    }
+    let desired_badge_pad = UiRect::axes(
+        px((7.0 * group_ui_scale).round().max(3.0)),
+        px((2.0 * group_ui_scale).round().max(1.0)),
+    );
+    let desired_badge_gap = px((5.0 * group_ui_scale).round().max(2.0));
+    let desired_badge_radius = BorderRadius::all(px((5.0 * group_ui_scale).round().max(2.0)));
+    for mut badge_style in &mut overlays.group_badges {
+        if badge_style.padding != desired_badge_pad
+            || badge_style.column_gap != desired_badge_gap
+            || badge_style.border_radius != desired_badge_radius
+        {
+            badge_style.padding = desired_badge_pad;
+            badge_style.column_gap = desired_badge_gap;
+            badge_style.border_radius = desired_badge_radius;
+        }
+    }
+    for (label, mut font) in &mut overlays.group_labels {
+        let target_px = (label.base_size * group_ui_scale).clamp(6.0, 20.0);
+        let desired_fs = FontSize::Px((target_px * 2.0).round() * 0.5);
+        if font.font_size != desired_fs {
+            font.font_size = desired_fs;
         }
     }
 
@@ -4540,9 +5126,11 @@ fn update_wire_endpoints(
                     // Expanded/split: fan individual large source pills cleanly into the Reroute dot!
                     meta.accent = PORTAL_PALETTE[(ch_idx + slot) % PORTAL_PALETTE.len()];
                     meta.show_target_end = true;
-                    let slot_pitch_phys = 28.0 * scale_factor;
+                    let fan_pill_scale = zoom.clamp(0.48, 1.70);
+                    let fan_pill_h = (20.0 * fan_pill_scale).round().clamp(11.0, 34.0);
+                    let slot_pitch_phys = (fan_pill_h + (8.0 * fan_pill_scale).clamp(4.0, 12.0)) * scale_factor;
                     let fan_y = (slot as f32 - (count as f32 - 1.0) * 0.5) * slot_pitch_phys;
-                    let reach_x = (64.0 * zoom.max(0.65)) * scale_factor;
+                    let reach_x = (64.0 * zoom.max(0.55)) * scale_factor;
                     let stub_start =
                         Vec2::new(meta.dst_center.x - reach_x, meta.dst_center.y + fan_y);
                     let handle_x = reach_x * 0.52;
@@ -4561,9 +5149,74 @@ fn update_wire_endpoints(
         }
     }
 
-    // Pass 2: Update all GPU Bezier wires (full wires, hover previews, fading portal stubs, external rays).
+    // Pass 2: Update all GPU Bezier wires (full wires, hover previews, fading portal stubs, external rays, drag preview).
+    let mut drag_preview_active = false;
     for (wire, mat_node, mut style, mut vis, wire_computed, wire_tf) in &mut q_wires {
         match wire.role {
+            WireRole::DragPreview => {
+                let Some(drag) = &view.wire_drag else {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                };
+                let src_center = outputs_map
+                    .get(&(drag.source_node_id.as_str(), drag.source_port_index))
+                    .copied()
+                    .unwrap_or_else(|| vp_top_left + drag.start_screen_logical * scale_factor);
+                let dst_center = drag
+                    .hovered_target
+                    .as_ref()
+                    .and_then(|(tid, tscript)| {
+                        inputs_map
+                            .get(&(tid.as_str(), Some(tscript.as_str())))
+                            .or_else(|| inputs_map.get(&(tid.as_str(), None)))
+                            .copied()
+                    })
+                    .unwrap_or_else(|| vp_top_left + drag.cursor_screen_logical * scale_factor);
+                let (p0, p1, p2, p3) =
+                    compute_full_wire_bezier(src_center, dst_center, world_scale, 0.0);
+                let preview_color = if drag.is_call {
+                    colors::WIRE_CALL
+                } else if drag.hovered_target.is_some() {
+                    colors::PLAY_GREEN
+                } else {
+                    colors::GRAPH_NODE_SELECTED_BORDER
+                };
+                let span_len = (dst_center - src_center).length().max(40.0);
+                let width = (2.8 * zoom).clamp(1.8, 4.4) * scale_factor;
+                let dash_count = (span_len / (16.0 * scale_factor)).clamp(3.0, 28.0);
+                apply_wire_bezier(
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    color_to_linear_vec4(preview_color),
+                    width,
+                    dash_count,
+                    if drag.is_call { 0.45 } else { 0.72 },
+                    elapsed * 2.2,
+                    0.0,
+                    "",
+                    "",
+                    &[],
+                    occ_fade_phys,
+                    occ_corner_cap_phys,
+                    0.0,
+                    vp_top_left,
+                    vp_size,
+                    inv,
+                    scale_factor,
+                    pad_phys,
+                    &mat_node.0,
+                    &mut style,
+                    &mut vis,
+                    wire_computed,
+                    wire_tf,
+                    &mut materials,
+                );
+                drag_preview_active = true;
+            }
             WireRole::ExternalExit => {
                 let Some(&src_center) =
                     outputs_map.get(&(wire.source_node_id.as_str(), wire.source_port_index))
@@ -4903,8 +5556,19 @@ fn update_wire_endpoints(
         .and_then(|ek| truncated_map.get(&ek))
         .map(|m| m.target_channel_key.clone());
 
-    let mut need_redraw = false;
+    let mut need_redraw = drag_preview_active;
     let margin_phys = 180.0 * scale_factor;
+    let pill_scale = zoom.clamp(0.48, 1.70);
+    let pill_h = (20.0 * pill_scale).round().clamp(11.0, 34.0);
+    let half_h = pill_h * 0.5;
+    let pill_pad_x = (6.0 * pill_scale).round().clamp(3.0, 11.0);
+    let pill_gap = (5.0 * pill_scale).round().clamp(2.5, 9.0);
+    let pill_border_w = (1.0 * pill_scale).clamp(0.8, 1.8);
+    let desired_pill_h = px(pill_h);
+    let desired_pill_pad = UiRect::axes(px(pill_pad_x), px(0.0));
+    let desired_pill_gap = px(pill_gap);
+    let desired_pill_border = UiRect::all(px(pill_border_w));
+    let desired_pill_radius = BorderRadius::all(px(half_h));
     for (mut pill, mut style, mut bg, mut border, pill_computed) in &mut overlays.pills {
         let Some(meta) = truncated_map.get(&pill.edge_key) else {
             pill.is_merged_collapsed = false;
@@ -4946,22 +5610,22 @@ fn update_wire_endpoints(
             need_redraw = true;
         }
         let tip_logical = tip_vp * inv;
-        let half_h = 10.0;
         let pill_w = if pill_computed.size().x > 1.0 {
             pill_computed.size().x * inv
         } else {
             need_redraw = true;
-            64.0
+            64.0 * pill_scale
         };
         // Merged/expanded target pills attach flush to the left end of their horizontal fanned stub;
         // single curved stubs extend cleanly along their tangent with elbow clearance.
+        let nudge_amt = 16.0 * pill_scale;
         let (extend_right, vertical_nudge) = if !pill.is_source_end && meta.channel_count > 1 {
             (false, 0.0)
         } else if pill.is_source_end {
             let turned_back = (meta.src_stub.3.x - meta.src_stub.2.x) < 0.0;
             let dy_dir = (meta.src_stub.3.y - meta.src_center.y).signum();
             let nudge = if turned_back {
-                if dy_dir == 0.0 { 16.0 } else { dy_dir * 16.0 }
+                if dy_dir == 0.0 { nudge_amt } else { dy_dir * nudge_amt }
             } else {
                 0.0
             };
@@ -4970,47 +5634,62 @@ fn update_wire_endpoints(
             let turned_back = (meta.dst_stub.1.x - meta.dst_stub.0.x) < 0.0;
             let dy_dir = (meta.dst_stub.0.y - meta.dst_center.y).signum();
             let nudge = if turned_back {
-                if dy_dir == 0.0 { -16.0 } else { dy_dir * 16.0 }
+                if dy_dir == 0.0 { -nudge_amt } else { dy_dir * nudge_amt }
             } else {
                 0.0
             };
             (turned_back, nudge)
         };
+        let attach_overlap = (2.0 * pill_scale).round().max(1.0);
         let mut pill_left = if extend_right {
-            (tip_logical.x - 2.0).round()
+            (tip_logical.x - attach_overlap).round()
         } else {
-            (tip_logical.x - pill_w + 2.0).round()
+            (tip_logical.x - pill_w + attach_overlap).round()
         };
         let pill_top = (tip_logical.y - half_h + vertical_nudge).round();
         // Keep the pill strictly outside its own node card (and left of its Reroute dot if present).
+        let card_clearance = (8.0 * pill_scale).round().max(4.0);
+        let rr_clearance = (10.0 * pill_scale).round().max(5.0);
         if pill.is_source_end {
             if let Some((tl, br)) = meta.src_card_rect {
                 let card_top = (tl.y - vp_top_left.y) * inv;
                 let card_bot = (br.y - vp_top_left.y) * inv;
                 let card_right = (br.x - vp_top_left.x) * inv;
-                if pill_top + 20.0 > card_top - 4.0 && pill_top < card_bot + 4.0 {
-                    pill_left = pill_left.max((card_right + 8.0).round());
+                if pill_top + pill_h > card_top - 4.0 && pill_top < card_bot + 4.0 {
+                    pill_left = pill_left.max((card_right + card_clearance).round());
                 }
             }
         } else if let Some(rr) = reroute_map.get(&meta.target_channel_key) {
             let rr_x = (rr.reroute_pos.x - vp_top_left.x) * inv;
             let rr_y = (rr.reroute_pos.y - vp_top_left.y) * inv;
-            if pill_top + 20.0 > rr_y - 12.0 && pill_top < rr_y + 12.0 {
-                pill_left = pill_left.min((rr_x - pill_w - 10.0).round());
+            if pill_top + pill_h > rr_y - 12.0 * pill_scale && pill_top < rr_y + 12.0 * pill_scale {
+                pill_left = pill_left.min((rr_x - pill_w - rr_clearance).round());
             }
         } else if let Some((tl, br)) = meta.dst_card_rect {
             let card_top = (tl.y - vp_top_left.y) * inv;
             let card_bot = (br.y - vp_top_left.y) * inv;
             let card_left = (tl.x - vp_top_left.x) * inv;
-            if pill_top + 20.0 > card_top - 4.0 && pill_top < card_bot + 4.0 {
-                pill_left = pill_left.min((card_left - pill_w - 8.0).round());
+            if pill_top + pill_h > card_top - 4.0 && pill_top < card_bot + 4.0 {
+                pill_left = pill_left.min((card_left - pill_w - card_clearance).round());
             }
         }
         let desired_left = px(pill_left);
         let desired_top = px(pill_top);
-        if style.left != desired_left || style.top != desired_top {
+        if style.left != desired_left
+            || style.top != desired_top
+            || style.height != desired_pill_h
+            || style.padding != desired_pill_pad
+            || style.column_gap != desired_pill_gap
+            || style.border != desired_pill_border
+            || style.border_radius != desired_pill_radius
+        {
             style.left = desired_left;
             style.top = desired_top;
+            style.height = desired_pill_h;
+            style.padding = desired_pill_pad;
+            style.column_gap = desired_pill_gap;
+            style.border = desired_pill_border;
+            style.border_radius = desired_pill_radius;
         }
 
         let is_hovered = view.hovered_portal_edge == Some(pill.edge_key)
@@ -5037,20 +5716,37 @@ fn update_wire_endpoints(
         }
     }
 
-    for (dot, mut bg) in &mut overlays.pill_dots {
+    let dot_sz = (8.0 * pill_scale).round().clamp(4.0, 14.0);
+    let desired_dot_w = px(dot_sz);
+    let desired_dot_radius = BorderRadius::all(px(dot_sz * 0.5));
+    for (dot, mut dot_style, mut bg) in &mut overlays.pill_dots {
         let Some(meta) = truncated_map.get(&dot.edge_key) else {
             continue;
         };
         if bg.0 != meta.accent {
             bg.0 = meta.accent;
         }
+        if dot_style.width != desired_dot_w
+            || dot_style.height != desired_dot_w
+            || dot_style.border_radius != desired_dot_radius
+        {
+            dot_style.width = desired_dot_w;
+            dot_style.height = desired_dot_w;
+            dot_style.border_radius = desired_dot_radius;
+        }
     }
 
     let compact_labels = view.zoom < 0.58;
-    for (pt, mut text) in &mut overlays.pill_texts {
+    let pill_font_px = (((10.0 * pill_scale).clamp(6.5, 17.0)) * 2.0).round() * 0.5;
+    let desired_pill_fs = FontSize::Px(pill_font_px);
+    for (pt, mut text, mut font) in &mut overlays.pill_texts {
         let Some(meta) = truncated_map.get(&pt.edge_key) else {
             continue;
         };
+        if font.font_size != desired_pill_fs {
+            font.font_size = desired_pill_fs;
+            need_redraw = true;
+        }
         let flow = "→";
         let desired = if !pt.is_source_end && meta.channel_count > 1 && !meta.channel_expanded {
             if compact_labels {
@@ -5078,7 +5774,10 @@ fn update_wire_endpoints(
         }
     }
 
-    // Pass 4: Position & style Blender-style Reroute dots (always a crisp small 10x10 circle).
+    // Pass 4: Position & style Blender-style Reroute dots (zoom-scaled circle).
+    let rr_size_px = (10.0 * zoom).clamp(6.0, 17.0).round();
+    let rr_radius_px = rr_size_px * 0.5;
+    let rr_border = UiRect::all(px((2.0 * zoom).clamp(1.2, 3.0)));
     for (mut dot, mut style, mut bg, mut border) in &mut overlays.reroutes {
         let Some(rr) = reroute_map.get(&dot.target_channel_key) else {
             if style.display != Display::None {
@@ -5109,14 +5808,12 @@ fn update_wire_endpoints(
             && (view.hovered_portal_channel.as_ref() == Some(&dot.target_channel_key)
                 || hovered_edge_channel.as_ref() == Some(&dot.target_channel_key));
 
-        let size_px = 10.0_f32;
-        let radius_px = size_px * 0.5;
         let pos_logical = pos_vp * inv;
-        let desired_left = px((pos_logical.x - radius_px).round());
-        let desired_top = px((pos_logical.y - radius_px).round());
-        let desired_w = px(size_px);
-        let desired_h = px(size_px);
-        let desired_radius = BorderRadius::all(px(radius_px));
+        let desired_left = px((pos_logical.x - rr_radius_px).round());
+        let desired_top = px((pos_logical.y - rr_radius_px).round());
+        let desired_w = px(rr_size_px);
+        let desired_h = px(rr_size_px);
+        let desired_radius = BorderRadius::all(px(rr_radius_px));
 
         if style.display != Display::Flex {
             style.display = Display::Flex;
@@ -5126,12 +5823,14 @@ fn update_wire_endpoints(
             || style.top != desired_top
             || style.width != desired_w
             || style.height != desired_h
+            || style.border != rr_border
             || style.border_radius != desired_radius
         {
             style.left = desired_left;
             style.top = desired_top;
             style.width = desired_w;
             style.height = desired_h;
+            style.border = rr_border;
             style.border_radius = desired_radius;
         }
 
@@ -5313,6 +6012,12 @@ fn rebuild_context_menu_on_change(
                 danger: false,
             });
             if path != &project.startup_script {
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::Pencil,
+                    label: "Rename Script".to_string(),
+                    action: GraphContextAction::RenameScript(path.clone()),
+                    danger: false,
+                });
                 items.push(MenuItemSpec::Divider);
                 items.push(MenuItemSpec::Action {
                     icon: Icon::Trash2,
@@ -5335,11 +6040,106 @@ fn rebuild_context_menu_on_change(
                 action: GraphContextAction::NewScriptInFolder(folder.clone()),
                 danger: false,
             });
+            items.push(MenuItemSpec::Action {
+                icon: Icon::Pencil,
+                label: "Rename Folder".to_string(),
+                action: GraphContextAction::RenameFolder(folder.clone()),
+                danger: false,
+            });
             items.push(MenuItemSpec::Divider);
             items.push(MenuItemSpec::Action {
                 icon: Icon::Trash2,
                 label: "Delete Folder Scripts".to_string(),
                 action: GraphContextAction::DeleteFolder(folder.clone()),
+                danger: true,
+            });
+        }
+        ContextMenuTarget::ConnectNewScript {
+            source_script,
+            source_line,
+            is_call,
+        } => {
+            items.push(MenuItemSpec::Action {
+                icon: if *is_call {
+                    Icon::CornerDownRight
+                } else {
+                    Icon::FilePlus
+                },
+                label: if *is_call {
+                    "New Script & Connect (Call)".to_string()
+                } else {
+                    "New Script & Connect (Goto)".to_string()
+                },
+                action: GraphContextAction::CreateAndBindPort {
+                    source: source_script.clone(),
+                    source_line: *source_line,
+                },
+                danger: false,
+            });
+        }
+        ContextMenuTarget::PortEdge {
+            source_script,
+            source_line,
+            target_script,
+            target_node_id,
+            is_call,
+            is_unconnected,
+        } => {
+            items.push(MenuItemSpec::Action {
+                icon: Icon::Repeat,
+                label: if *is_call {
+                    "Switch to Goto".to_string()
+                } else {
+                    "Switch to Call".to_string()
+                },
+                action: GraphContextAction::SwitchWireKind {
+                    source: source_script.clone(),
+                    source_line: *source_line,
+                    target: target_script.clone(),
+                    from_is_call: *is_call,
+                },
+                danger: false,
+            });
+            items.push(MenuItemSpec::Action {
+                icon: Icon::FileCode,
+                label: "Jump to Source Line".to_string(),
+                action: GraphContextAction::JumpToWireSource {
+                    source: source_script.clone(),
+                    source_line: *source_line,
+                    target: target_script.clone(),
+                    is_call: *is_call,
+                },
+                danger: false,
+            });
+            if !*is_unconnected && !target_node_id.is_empty() {
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::Crosshair,
+                    label: "Focus Target Node".to_string(),
+                    action: GraphContextAction::FocusTargetNode(target_node_id.clone()),
+                    danger: false,
+                });
+                items.push(MenuItemSpec::Divider);
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::Unlink,
+                    label: "Unlink Target (Keep Command)".to_string(),
+                    action: GraphContextAction::UnlinkWire {
+                        source: source_script.clone(),
+                        source_line: *source_line,
+                    },
+                    danger: false,
+                });
+            } else {
+                items.push(MenuItemSpec::Divider);
+            }
+            items.push(MenuItemSpec::Action {
+                icon: Icon::Trash2,
+                label: "Delete Statement".to_string(),
+                action: GraphContextAction::DeleteWireStatement {
+                    source: source_script.clone(),
+                    source_line: *source_line,
+                    target: target_script.clone(),
+                    is_call: *is_call,
+                },
                 danger: true,
             });
         }
@@ -5450,8 +6250,9 @@ fn on_context_action_press(
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,
     mut menu: ResMut<GraphContextMenuState>,
+    mut rename_modal: ResMut<RenameModalState>,
     mut playback: ResMut<ViewportPlaybackState>,
-    mut control: MessageWriter<RuntimeControl>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -5513,12 +6314,13 @@ fn on_context_action_press(
             view.target_zoom = 0.96;
         }
         GraphContextAction::RunScript(path) => {
-            if project.has_dirty_documents() {
-                let _ = project.save_all_dirty();
-            }
             playback.paused = false;
-            control.write(RuntimeControl::PlayScript { path: path.clone() });
-            project.log_info(format!("Running {path}..."));
+            preview_req.write(PreviewLaunchRequest {
+                script_path: Some(path),
+            });
+        }
+        GraphContextAction::RenameScript(path) => {
+            rename_modal.open_for_script(path);
         }
         GraphContextAction::DeleteScript(path) => {
             project.delete_script(&path);
@@ -5531,8 +6333,79 @@ fn on_context_action_press(
         GraphContextAction::NewScriptInFolder(folder) => {
             project.create_new_script_at(Some(&folder), None);
         }
+        GraphContextAction::RenameFolder(folder) => {
+            rename_modal.open_for_folder(folder);
+        }
         GraphContextAction::DeleteFolder(folder) => {
             project.delete_folder(&folder);
+        }
+        GraphContextAction::CreateAndBindPort {
+            source,
+            source_line,
+        } => {
+            let folder = match &project.graph_scope {
+                GraphScope::Folder(f) => Some(f.clone()),
+                _ => None,
+            };
+            let created = project.create_new_script_at(folder.as_deref(), Some(world_pos));
+            project.set_connection_target_at_line(&source, source_line, Some(&created));
+        }
+        GraphContextAction::SwitchWireKind {
+            source,
+            source_line,
+            target,
+            from_is_call,
+        } => {
+            if source_line > 0 {
+                project.switch_connection_kind_at_line(&source, source_line);
+            } else {
+                project.switch_script_connection_kind(&source, &target, from_is_call);
+            }
+        }
+        GraphContextAction::UnlinkWire {
+            source,
+            source_line,
+        } => {
+            if source_line > 0 {
+                project.set_connection_target_at_line(&source, source_line, None);
+            }
+        }
+        GraphContextAction::DeleteWireStatement {
+            source,
+            source_line,
+            target,
+            is_call,
+        } => {
+            if source_line > 0 {
+                project.delete_connection_at_line(&source, source_line);
+            } else {
+                project.disconnect_scripts(&source, &target, is_call);
+            }
+        }
+        GraphContextAction::JumpToWireSource {
+            source,
+            source_line,
+            target,
+            is_call,
+        } => {
+            if source_line > 0 {
+                project.jump_to_script_line(&source, source_line);
+            } else if let Some(line) = project.find_connection_line(&source, &target, is_call) {
+                project.jump_to_script_line(&source, line);
+            }
+        }
+        GraphContextAction::FocusTargetNode(target_node_id) => {
+            let graph = active_display_graph(&project);
+            if let Some(node) = graph.node(&target_node_id) {
+                project.select_graph_node(Some(target_node_id));
+                let vp_size = q_vp
+                    .single()
+                    .map(|c| c.size() * c.inverse_scale_factor())
+                    .unwrap_or(Vec2::new(720.0, 340.0));
+                view.target_zoom = view.target_zoom.clamp(0.75, 1.10);
+                let center_world = node.position + Vec2::new(118.0, 64.0);
+                view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+            }
         }
     }
 }
