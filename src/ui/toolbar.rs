@@ -9,7 +9,6 @@
 use bevy::{
     feathers::{
         constants::{fonts, size},
-        containers::flex_spacer,
         controls::{
             ButtonVariant, FeathersTextInput, FeathersTextInputContainer, FeathersToolButton,
         },
@@ -90,12 +89,17 @@ pub fn toolbar_scene() -> impl Scene {
         BackgroundColor({colors::TOOLBAR_BG})
         BorderColor::all(colors::PANEL_BORDER)
         Children [
-            // Left group: Hub Home + Project title / Open + Search
+            // Left group: Hub Home + Project title / Open + Search (equal flex half for true centering)
             Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
+                justify_content: JustifyContent::FlexStart,
                 column_gap: px(6),
+                overflow: Overflow::clip(),
             }
             Children [
                 @FeathersToolButton {
@@ -139,10 +143,9 @@ pub fn toolbar_scene() -> impl Scene {
                 ]
             ]
             --
-            @flex_spacer()
-            --
-            // Center group: Play / Pause / Step / Run File / Restart transport cluster
+            // Center group: Play / Pause / Step / Run File / Restart transport cluster (pinned at exact 50%)
             Node {
+                flex_shrink: 0.0,
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
@@ -186,13 +189,15 @@ pub fn toolbar_scene() -> impl Scene {
                 on(on_restart_clicked)
             ]
             --
-            @flex_spacer()
-            --
-            // Right group: icon-only actions + Log popup trigger
+            // Right group: icon-only actions + Log popup trigger (equal flex half for true centering)
             Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
+                justify_content: JustifyContent::FlexEnd,
                 column_gap: px(4),
             }
             Children [

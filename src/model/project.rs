@@ -544,10 +544,14 @@ impl EditorProject {
         }
         self.active_tab = Some(path.to_string());
         self.selected_command = initial_cmd;
-        self.selected_graph_node = self
-            .graph
-            .node_for_script(path)
-            .map(ToString::to_string);
+        self.selected_graph_node = match &self.graph_scope {
+            GraphScope::Root => self.graph.node_for_script(path).map(ToString::to_string),
+            GraphScope::Folder(_) => Some(path.to_string()),
+            GraphScope::Script(scope_path) if scope_path == path => {
+                self.selected_graph_node.clone()
+            }
+            GraphScope::Script(_) => self.selected_graph_node.clone(),
+        };
         self.session_dirty = true;
         self.bump();
     }
@@ -586,6 +590,15 @@ impl EditorProject {
 
     pub fn enter_folder_scope(&mut self, folder: String) {
         self.log_info(format!("Opened folder: Home > {folder}"));
+        if self
+            .active_tab
+            .as_deref()
+            .is_some_and(|p| nested_story_folder(p).as_deref() == Some(folder.as_str()))
+        {
+            self.selected_graph_node = self.active_tab.clone();
+        } else {
+            self.selected_graph_node = None;
+        }
         self.graph_scope = GraphScope::Folder(folder);
         self.session_dirty = true;
         self.bump_graph();
@@ -602,6 +615,7 @@ impl EditorProject {
         } else {
             self.log_info(format!("Script CFG: Home > {name}"));
         }
+        self.selected_graph_node = None;
         self.graph_scope = GraphScope::Script(path);
         self.session_dirty = true;
         self.bump_graph();

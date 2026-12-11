@@ -1,5 +1,6 @@
 pub mod command_list;
 pub mod graph;
+pub mod layout_engine;
 pub mod project;
 pub mod workspace;
 
@@ -8,8 +9,8 @@ pub use command_list::{
     insert_command_after, insert_else_into_if, move_top_level_command, parse_command_list,
 };
 pub use graph::{
-    BasicBlockKind, GraphEdge, GraphNodeData, GraphNodeKind, StoryGraph, build_script_cfg_graph,
-    build_story_graph,
+    BasicBlockKind, GraphEdge, GraphGroupFrame, GraphGroupKind, GraphNodeData, GraphNodeKind,
+    StoryGraph, build_script_cfg_graph, build_story_graph,
 };
 pub use project::{
     AssetCatalogIndex, EditorDiagnostic, EditorProject, GraphScope, LayoutPreset, LogEntry,

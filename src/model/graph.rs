@@ -8,7 +8,7 @@
 //!   so the GPU Bezier renderer draws them as dashed green curves, while direct transitions
 //!   draw as solid light-grey curves.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use bevy::math::Vec2;
@@ -94,12 +94,30 @@ pub struct UnreachableCodeWarning {
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphGroupKind {
+    Loop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphGroupFrame {
+    pub id: String,
+    pub title: String,
+    pub kind: GraphGroupKind,
+    /// Nesting depth (`0` = outermost group, `1` = nested inside another group, ...).
+    pub depth: usize,
+    /// Member node IDs visually enclosed by this frame.
+    pub member_node_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StoryGraph {
     pub nodes: Vec<GraphNodeData>,
     pub edges: Vec<GraphEdge>,
     /// Mapping from canonical script path -> owning graph node ID (script or folder).
     pub script_to_node: BTreeMap<String, String>,
+    /// Non-blocking visual backdrop frames (e.g. `while` / `for` loop blocks in Script CFG).
+    pub groups: Vec<GraphGroupFrame>,
 }
 
 impl StoryGraph {
@@ -381,6 +399,7 @@ pub fn build_story_graph(
         nodes,
         edges,
         script_to_node,
+        groups: Vec::new(),
     };
 
     compute_auto_layout(&mut graph, startup_script);
@@ -632,6 +651,7 @@ pub fn build_folder_subgraph(
         nodes,
         edges,
         script_to_node,
+        groups: Vec::new(),
     };
     compute_auto_layout(&mut graph, root_script);
     graph
@@ -668,10 +688,14 @@ pub fn build_script_cfg_graph(
         }
     }
 
+    // Render outer group frames behind nested inner frames.
+    builder.groups.sort_by_key(|g| g.depth);
+
     let mut graph = StoryGraph {
         nodes: builder.nodes,
         edges: builder.edges,
         script_to_node: BTreeMap::new(),
+        groups: builder.groups,
     };
     compute_auto_layout(&mut graph, script_path);
     graph
@@ -714,10 +738,12 @@ struct ScriptCfgBuilder<'a> {
     may_return: &'a BTreeMap<String, bool>,
     nodes: Vec<GraphNodeData>,
     edges: Vec<GraphEdge>,
+    groups: Vec<GraphGroupFrame>,
     seq_counter: usize,
     branch_counter: usize,
     choice_counter: usize,
     loop_counter: usize,
+    loop_depth: usize,
 }
 
 impl<'a> ScriptCfgBuilder<'a> {
@@ -735,10 +761,12 @@ impl<'a> ScriptCfgBuilder<'a> {
             may_return,
             nodes: Vec::new(),
             edges: Vec::new(),
+            groups: Vec::new(),
             seq_counter: 0,
             branch_counter: 0,
             choice_counter: 0,
             loop_counter: 0,
+            loop_depth: 0,
         }
     }
 
@@ -1027,8 +1055,11 @@ impl<'a> ScriptCfgBuilder<'a> {
                 let cond_str = slice_trimmed(self.source, condition.span.start..condition.span.end);
                 let is_infinite = matches!(condition.kind, ExprKind::Bool(true));
                 self.loop_counter += 1;
+                let loop_id = self.loop_counter;
+                let current_depth = self.loop_depth;
+                let start_node_count = self.nodes.len();
                 let loop_node = self.add_block(
-                    format!("Loop #{}", self.loop_counter),
+                    format!("Loop #{loop_id}"),
                     format!("L{start_line}–L{end_line}"),
                     BasicBlockKind::Loop,
                     start_line,
@@ -1046,7 +1077,9 @@ impl<'a> ScriptCfgBuilder<'a> {
                     is_call: false,
                 };
                 if !body.statements.is_empty() {
+                    self.loop_depth += 1;
                     let body_exits = self.build_stmts(&body.statements, vec![body_entry]);
+                    self.loop_depth = self.loop_depth.saturating_sub(1);
                     for mut back in body_exits {
                         back.label = "repeat".to_string();
                         back.conditional = true;
@@ -1054,6 +1087,17 @@ impl<'a> ScriptCfgBuilder<'a> {
                         self.connect_exit(back, loop_node);
                     }
                 }
+                let member_node_ids: Vec<String> = self.nodes[start_node_count..]
+                    .iter()
+                    .map(|n| n.id.clone())
+                    .collect();
+                self.groups.push(GraphGroupFrame {
+                    id: format!("loop_frame:{loop_id}"),
+                    title: format!("while {}", truncate_cfg_text(&cond_str, 34)),
+                    kind: GraphGroupKind::Loop,
+                    depth: current_depth,
+                    member_node_ids,
+                });
 
                 incoming = if is_infinite {
                     Vec::new()
@@ -1454,426 +1498,9 @@ fn truncate_cfg_text(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Computes a Sugiyama-style left-to-right layered DAG layout starting from `startup_script`,
-/// using cycle-safe longest-path layering, multi-pass port-aware barycenter + adjacent-swap
-/// crossing minimization, and parent-port-aligned vertical placement.
+/// Computes a layered DAG layout for the story graph.
 pub fn compute_auto_layout(graph: &mut StoryGraph, startup_script: &str) {
-    let n = graph.nodes.len();
-    if n == 0 {
-        return;
-    }
-
-    let id_to_idx: BTreeMap<String, usize> = graph
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| (node.id.clone(), i))
-        .collect();
-
-    // 1. Collect all logical edges (for layering) and visible wire edges (for crossing minimization).
-    // Logical edges include entry-target badges so `startup -> entry` orders left-to-right.
-    let mut logical_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (u, node) in graph.nodes.iter().enumerate() {
-        for port in &node.outgoing_ports {
-            if let Some(&v) = id_to_idx.get(&port.target_node_id)
-                && v != u
-                && !logical_adj[u].contains(&v)
-            {
-                logical_adj[u].push(v);
-            }
-        }
-    }
-
-    // Visible port-indexed edges: (u, port_index, v).
-    let mut visible_edges: Vec<(usize, usize, usize)> = Vec::new();
-    for edge in &graph.edges {
-        if let (Some(&u), Some(&v)) = (
-            id_to_idx.get(&edge.source_node_id),
-            id_to_idx.get(&edge.target_node_id),
-        ) && u != v
-        {
-            visible_edges.push((u, edge.source_port_index, v));
-        }
-    }
-
-    // 2. Break cycles via DFS from `startup_script` so layering operates on a strict DAG.
-    let root_idx = graph
-        .script_to_node
-        .get(startup_script)
-        .and_then(|id| id_to_idx.get(id).copied());
-
-    let mut visit_state = vec![0u8; n]; // 0 = unvisited, 1 = on stack, 2 = done
-    let mut dag_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut topo_rev: Vec<usize> = Vec::with_capacity(n);
-
-    fn dfs_break_cycles(
-        u: usize,
-        logical_adj: &[Vec<usize>],
-        visit_state: &mut [u8],
-        dag_adj: &mut [Vec<usize>],
-        topo_rev: &mut Vec<usize>,
-    ) {
-        visit_state[u] = 1;
-        for &v in &logical_adj[u] {
-            match visit_state[v] {
-                0 => {
-                    dag_adj[u].push(v);
-                    dfs_break_cycles(v, logical_adj, visit_state, dag_adj, topo_rev);
-                }
-                2 => {
-                    dag_adj[u].push(v);
-                }
-                _ => {
-                    // Back-edge in a cycle: ignore for forward layering.
-                }
-            }
-        }
-        visit_state[u] = 2;
-        topo_rev.push(u);
-    }
-
-    if let Some(root) = root_idx {
-        dfs_break_cycles(root, &logical_adj, &mut visit_state, &mut dag_adj, &mut topo_rev);
-    }
-    // Visit any remaining nodes (e.g. disconnected scripts) starting from zero-indegree roots first.
-    let mut indeg = vec![0usize; n];
-    for edges_u in &logical_adj {
-        for &v in edges_u {
-            indeg[v] += 1;
-        }
-    }
-    let mut start_order: Vec<usize> = (0..n).collect();
-    start_order.sort_by_key(|&i| (indeg[i], i));
-    for i in start_order {
-        if visit_state[i] == 0 {
-            dfs_break_cycles(i, &logical_adj, &mut visit_state, &mut dag_adj, &mut topo_rev);
-        }
-    }
-
-    // 3. Longest-path layering on the cycle-free DAG.
-    topo_rev.reverse();
-    let mut col_of = vec![0usize; n];
-    for &u in &topo_rev {
-        for &v in &dag_adj[u] {
-            if col_of[v] < col_of[u] + 1 {
-                col_of[v] = col_of[u] + 1;
-            }
-        }
-    }
-
-    // Keep nodes that are completely unreachable from `root_idx` neatly separated if `root_idx` exists.
-    if let Some(root) = root_idx {
-        let mut reachable = vec![false; n];
-        let mut q = VecDeque::new();
-        reachable[root] = true;
-        q.push_back(root);
-        while let Some(u) = q.pop_front() {
-            for &v in &logical_adj[u] {
-                if !reachable[v] {
-                    reachable[v] = true;
-                    q.push_back(v);
-                }
-            }
-        }
-        let max_reach_col = (0..n)
-            .filter(|&i| reachable[i])
-            .map(|i| col_of[i])
-            .max()
-            .unwrap_or(0);
-        for i in 0..n {
-            if !reachable[i] {
-                col_of[i] += max_reach_col + 1;
-            }
-        }
-    }
-
-    let max_col = col_of.iter().copied().max().unwrap_or(0);
-    let mut columns: Vec<Vec<usize>> = vec![Vec::new(); max_col + 1];
-    for (idx, &c) in col_of.iter().enumerate() {
-        columns[c].push(idx);
-    }
-
-    // Build layout edges for ordering (prefer visible wires; fall back to logical edges when a node has none).
-    let mut order_edges: Vec<(usize, usize, usize)> = visible_edges.clone();
-    if order_edges.is_empty() {
-        for (u, node) in graph.nodes.iter().enumerate() {
-            for port in &node.outgoing_ports {
-                if let Some(&v) = id_to_idx.get(&port.target_node_id)
-                    && u != v
-                    && col_of[u] < col_of[v]
-                {
-                    order_edges.push((u, port.port_index, v));
-                }
-            }
-        }
-    } else {
-        // Only consider forward edges in crossing minimization to keep sweeps monotonic.
-        order_edges.retain(|&(u, _, v)| col_of[u] < col_of[v]);
-    }
-
-    let port_counts: Vec<usize> = graph
-        .nodes
-        .iter()
-        .map(|node| node.outgoing_ports.len().max(1))
-        .collect();
-
-    // Helper: compute current row rank inside each column.
-    let compute_ranks = |cols: &[Vec<usize>]| -> Vec<usize> {
-        let mut rank = vec![0usize; n];
-        for col in cols {
-            for (r, &node_idx) in col.iter().enumerate() {
-                rank[node_idx] = r;
-            }
-        }
-        rank
-    };
-
-    // Helper: count exact crossings involving column `col_idx` (with both left & right neighbors,
-    // including same-source port-order crossings!).
-    let crossings_for_column = |cols: &[Vec<usize>], col_idx: usize| -> usize {
-        let rank = compute_ranks(cols);
-        let mut incident: Vec<(f32, f32)> = Vec::new();
-        let mut total = 0usize;
-
-        // Incoming edges landing in `col_idx` from earlier columns.
-        incident.clear();
-        for &(u, p_idx, v) in &order_edges {
-            if col_of[v] == col_idx {
-                let src_y = rank[u] as f32 + (p_idx as f32 + 0.5) / port_counts[u] as f32;
-                let dst_y = rank[v] as f32;
-                incident.push((src_y, dst_y));
-            }
-        }
-        for i in 0..incident.len() {
-            for j in (i + 1)..incident.len() {
-                let (s1, d1) = incident[i];
-                let (s2, d2) = incident[j];
-                if (s1 < s2 && d1 > d2) || (s1 > s2 && d1 < d2) {
-                    total += 1;
-                }
-            }
-        }
-
-        // Outgoing edges leaving `col_idx` to later columns.
-        incident.clear();
-        for &(u, p_idx, v) in &order_edges {
-            if col_of[u] == col_idx {
-                let src_y = rank[u] as f32 + (p_idx as f32 + 0.5) / port_counts[u] as f32;
-                let dst_y = rank[v] as f32;
-                incident.push((src_y, dst_y));
-            }
-        }
-        for i in 0..incident.len() {
-            for j in (i + 1)..incident.len() {
-                let (s1, d1) = incident[i];
-                let (s2, d2) = incident[j];
-                if (s1 < s2 && d1 > d2) || (s1 > s2 && d1 < d2) {
-                    total += 1;
-                }
-            }
-        }
-
-        total
-    };
-
-    // 4. Multi-pass port-aware barycenter sweeps + bounded adjacent-swap refinement.
-    for _pass in 0..4 {
-        // Forward sweep: order each column by incoming source-port barycenter.
-        for c in 1..=max_col {
-            if columns[c].len() <= 1 {
-                continue;
-            }
-            let rank = compute_ranks(&columns);
-            let mut keyed: Vec<(f32, usize, usize)> = columns[c]
-                .iter()
-                .enumerate()
-                .map(|(orig_pos, &v)| {
-                    let mut sum = 0.0f32;
-                    let mut cnt = 0usize;
-                    for &(u, p_idx, dst) in &order_edges {
-                        if dst == v {
-                            sum += rank[u] as f32 + (p_idx as f32 + 0.5) / port_counts[u] as f32;
-                            cnt += 1;
-                        }
-                    }
-                    let key = if cnt > 0 {
-                        sum / cnt as f32
-                    } else {
-                        orig_pos as f32
-                    };
-                    (key, orig_pos, v)
-                })
-                .collect();
-            keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            columns[c] = keyed.into_iter().map(|(_, _, v)| v).collect();
-
-            // Local adjacent-swap pass on moderately sized columns to eliminate remaining inversions.
-            if columns[c].len() <= 32 {
-                for _round in 0..2 {
-                    let mut improved = false;
-                    for i in 0..(columns[c].len() - 1) {
-                        let before = crossings_for_column(&columns, c);
-                        columns[c].swap(i, i + 1);
-                        let after = crossings_for_column(&columns, c);
-                        if after < before {
-                            improved = true;
-                        } else {
-                            columns[c].swap(i, i + 1);
-                        }
-                    }
-                    if !improved {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Backward sweep: order each column by outgoing target barycenter.
-        for c in (0..max_col).rev() {
-            if columns[c].len() <= 1 {
-                continue;
-            }
-            let rank = compute_ranks(&columns);
-            let mut keyed: Vec<(f32, usize, usize)> = columns[c]
-                .iter()
-                .enumerate()
-                .map(|(orig_pos, &u)| {
-                    let mut sum = 0.0f32;
-                    let mut cnt = 0usize;
-                    for &(src, _p_idx, v) in &order_edges {
-                        if src == u {
-                            sum += rank[v] as f32;
-                            cnt += 1;
-                        }
-                    }
-                    let key = if cnt > 0 {
-                        sum / cnt as f32
-                    } else {
-                        orig_pos as f32
-                    };
-                    (key, orig_pos, u)
-                })
-                .collect();
-            keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            columns[c] = keyed.into_iter().map(|(_, _, u)| u).collect();
-
-            if columns[c].len() <= 32 {
-                for _round in 0..2 {
-                    let mut improved = false;
-                    for i in 0..(columns[c].len() - 1) {
-                        let before = crossings_for_column(&columns, c);
-                        columns[c].swap(i, i + 1);
-                        let after = crossings_for_column(&columns, c);
-                        if after < before {
-                            improved = true;
-                        } else {
-                            columns[c].swap(i, i + 1);
-                        }
-                    }
-                    if !improved {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // 5. Port-aligned vertical placement with accurate node height estimates and overlap resolution.
-    const COL_SPACING: f32 = 340.0;
-    const BASE_X: f32 = 56.0;
-    const BASE_Y: f32 = 72.0;
-    const ROW_GAP: f32 = 38.0;
-
-    let node_heights: Vec<f32> = graph
-        .nodes
-        .iter()
-        .map(|node| {
-            let wire_ports = node
-                .outgoing_ports
-                .iter()
-                .filter(|p| !p.is_entry_target && !p.is_call)
-                .count();
-            let collapsed_badges = node
-                .outgoing_ports
-                .len()
-                .saturating_sub(wire_ports)
-                .min(7);
-            let visible_ports = wire_ports + collapsed_badges;
-            match &node.kind {
-                GraphNodeKind::Script { .. } => 78.0 + visible_ports as f32 * 40.0,
-                GraphNodeKind::Folder { scripts, .. } => {
-                    let preview_rows = scripts.len().min(6) + usize::from(scripts.len() > 6);
-                    78.0 + preview_rows as f32 * 30.0 + visible_ports as f32 * 40.0
-                }
-                GraphNodeKind::Block { preview_lines, .. } => {
-                    78.0 + preview_lines.len() as f32 * 18.0 + visible_ports as f32 * 38.0
-                }
-            }
-        })
-        .collect();
-
-    let mut pos_y = vec![BASE_Y; n];
-
-    for (c, col) in columns.iter().enumerate() {
-        if col.is_empty() {
-            continue;
-        }
-        // Compute desired top Y for each node in this column.
-        let mut desired: Vec<f32> = Vec::with_capacity(col.len());
-        let mut fallback_y = BASE_Y;
-        for &v in col {
-            let mut sum = 0.0f32;
-            let mut cnt = 0usize;
-            if c > 0 {
-                for &(u, p_idx, dst) in &order_edges {
-                    if dst == v && col_of[u] < c {
-                        // Approximate output port vertical anchor on parent `u`.
-                        let port_y = pos_y[u] + 68.0 + p_idx as f32 * 44.0;
-                        sum += port_y - node_heights[v] * 0.25;
-                        cnt += 1;
-                    }
-                }
-            }
-            let target_y = if cnt > 0 { sum / cnt as f32 } else { fallback_y };
-            desired.push(target_y);
-            fallback_y = target_y + node_heights[v] + ROW_GAP;
-        }
-
-        // Enforce strict non-overlapping top-to-bottom spacing in the column.
-        let mut cursor_y = f32::NEG_INFINITY;
-        for (i, &v) in col.iter().enumerate() {
-            let y = if cursor_y.is_finite() {
-                desired[i].max(cursor_y)
-            } else {
-                desired[i]
-            };
-            pos_y[v] = y;
-            cursor_y = y + node_heights[v] + ROW_GAP;
-        }
-
-        // Gentle centering pass: if the column shifted downward during overlap resolution,
-        // shift the whole column as a group toward the mean of its desired Ys.
-        if c > 0 && col.len() > 1 {
-            let mean_desired: f32 = desired.iter().sum::<f32>() / desired.len() as f32;
-            let mean_actual: f32 =
-                col.iter().map(|&v| pos_y[v]).sum::<f32>() / col.len() as f32;
-            let shift = mean_desired - mean_actual;
-            for &v in col {
-                pos_y[v] += shift;
-            }
-        }
-    }
-
-    // Normalize Y so the topmost node always sits neatly at `BASE_Y`.
-    let min_y = pos_y.iter().copied().fold(f32::INFINITY, f32::min);
-    let y_shift = if min_y.is_finite() { BASE_Y - min_y } else { 0.0 };
-
-    for (c, col) in columns.iter().enumerate() {
-        let x = BASE_X + c as f32 * COL_SPACING;
-        for &idx in col {
-            graph.nodes[idx].position = Vec2::new(x, pos_y[idx] + y_shift);
-        }
-    }
+    super::layout_engine::compute_layered_layout(graph, startup_script);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3302,5 +2929,37 @@ choice("Pick") {
                 "scripts/ch01/a_merge.hks".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn script_cfg_emits_nested_loop_group_frames_excluding_post_loop_blocks() {
+        let src = r#"
+"A": "Before loop"
+while round < 3 {
+    "A": "Outer step"
+    while sub < 2 {
+        "A": "Inner step"
+    }
+}
+"A": "After loop"
+"#;
+        let cfg = build_script_cfg_graph("loop_test.hks", src, true, &BTreeMap::new());
+        assert_eq!(cfg.groups.len(), 2, "expected outer + inner loop frames");
+        assert_eq!(cfg.groups[0].depth, 0);
+        assert_eq!(cfg.groups[1].depth, 1);
+        assert_eq!(cfg.groups[0].title, "while round < 3");
+        assert_eq!(cfg.groups[1].title, "while sub < 2");
+
+        // Outer frame encloses all inner frame members; neither encloses the before/after blocks.
+        for inner_id in &cfg.groups[1].member_node_ids {
+            assert!(
+                cfg.groups[0].member_node_ids.contains(inner_id),
+                "outer loop frame must include inner member {inner_id}"
+            );
+        }
+        let first_block = &cfg.nodes.first().unwrap().id;
+        let last_block = &cfg.nodes.last().unwrap().id;
+        assert!(!cfg.groups[0].member_node_ids.contains(first_block));
+        assert!(!cfg.groups[0].member_node_ids.contains(last_block));
     }
 }

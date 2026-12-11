@@ -8,6 +8,7 @@
 //! - Conditional branches render as dashed green wires; direct `goto`/`call` as solid grey wires.
 
 use bevy::{
+    ecs::system::SystemParam,
     feathers::{
         constants::{fonts, size},
         controls::{ButtonVariant, FeathersToolButton},
@@ -29,7 +30,8 @@ use hiraku_engine::runtime_control::{RuntimeControl, RuntimeControlStatus};
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
-    BasicBlockKind, EditorProject, GraphNodeData, GraphNodeKind, GraphScope, StoryGraph,
+    BasicBlockKind, EditorProject, GraphGroupKind, GraphNodeData, GraphNodeKind, GraphScope,
+    StoryGraph,
     graph::{build_folder_subgraph, build_script_cfg_graph, display_script_name, nested_story_folder},
 };
 use crate::theme::{color_to_linear_vec4, colors};
@@ -44,6 +46,8 @@ const MINIMAP_NODE_W: f32 = 236.0;
 const MINIMAP_NODE_H: f32 = 120.0;
 const MAX_FOLDER_PREVIEW_SCRIPTS: usize = 6;
 const MAX_COLLAPSED_BADGES: usize = 6;
+
+const MAX_WIRE_OCCLUDERS: usize = 8;
 
 #[derive(AsBindGroup, Asset, TypePath, Debug, Clone)]
 pub struct ConnectionMaterial {
@@ -69,6 +73,14 @@ pub struct ConnectionMaterial {
     pub dash_offset: f32,
     #[uniform(0)]
     pub fade_end: f32,
+    #[uniform(0)]
+    pub occluder_count: f32,
+    #[uniform(0)]
+    pub occluder_fade: f32,
+    #[uniform(0)]
+    pub occluder_extra: Vec4,
+    #[uniform(0)]
+    pub occluders: [Vec4; MAX_WIRE_OCCLUDERS],
 }
 
 impl Default for ConnectionMaterial {
@@ -85,6 +97,10 @@ impl Default for ConnectionMaterial {
             dash_ratio: 0.55,
             dash_offset: 0.0,
             fade_end: 0.0,
+            occluder_count: 0.0,
+            occluder_fade: 36.0,
+            occluder_extra: Vec4::new(0.0, 36.0, 0.0, 0.0),
+            occluders: [Vec4::ZERO; MAX_WIRE_OCCLUDERS],
         }
     }
 }
@@ -144,6 +160,9 @@ pub struct GraphCanvasView {
     pub last_click: Option<(String, f64)>,
     pub minimap_origin: Vec2,
     pub minimap_scale: f32,
+    pub hovered_portal_edge: Option<usize>,
+    pub hovered_portal_channel: Option<(String, String)>,
+    pub expanded_portal_target: Option<(String, String)>,
 }
 
 impl Default for GraphCanvasView {
@@ -163,6 +182,9 @@ impl Default for GraphCanvasView {
             last_click: None,
             minimap_origin: Vec2::ZERO,
             minimap_scale: 0.12,
+            hovered_portal_edge: None,
+            hovered_portal_channel: None,
+            expanded_portal_target: None,
         }
     }
 }
@@ -177,7 +199,19 @@ pub struct GraphGridSurface;
 pub struct GraphWorldLayer;
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct GraphGroupLayer;
+
+#[derive(Component, Default, Clone, Copy)]
 pub struct GraphWireLayer;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct GraphWirePortalLayer;
+
+#[derive(Component, Clone, Default)]
+struct GraphGroupFrameView {
+    extra_nesting_levels: usize,
+    member_node_ids: Vec<String>,
+}
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct GraphBreadcrumbBar;
@@ -264,15 +298,82 @@ struct GraphInputPortAnchor {
     script_path: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireRole {
+    Full,
+    ExternalExit,
+    PortalSourceStub,
+    PortalTargetStub,
+    RerouteTrunk,
+}
+
 #[derive(Component, Clone)]
 struct GraphWireView {
+    edge_key: usize,
+    role: WireRole,
     source_node_id: String,
     source_port_index: usize,
     target_node_id: String,
     target_script: String,
     conditional: bool,
     is_call: bool,
-    fade_exit: bool,
+    was_truncated: bool,
+}
+
+#[derive(Component, Clone, Default)]
+struct GraphWirePortalPill {
+    edge_key: usize,
+    is_source_end: bool,
+    jump_target_node_id: String,
+    target_channel_key: (String, String),
+    is_merged_collapsed: bool,
+}
+
+#[derive(Component, Clone, Copy, Default)]
+struct PortalPillDot {
+    edge_key: usize,
+}
+
+#[derive(Component, Clone, Default)]
+struct PortalPillText {
+    edge_key: usize,
+    is_source_end: bool,
+    is_call: bool,
+    partner_label: String,
+}
+
+#[derive(Component, Clone, Default)]
+struct GraphRerouteDot {
+    target_channel_key: (String, String),
+    portal_count: usize,
+    single_portal_source_id: Option<String>,
+}
+
+#[derive(Component, Clone, Default)]
+struct RerouteDotText {
+    target_channel_key: (String, String),
+}
+
+const PORTAL_PALETTE: [Color; 8] = [
+    Color::srgb(0.36, 0.74, 0.98), // sky
+    Color::srgb(0.34, 0.84, 0.62), // emerald
+    Color::srgb(0.96, 0.72, 0.30), // amber
+    Color::srgb(0.76, 0.56, 0.98), // violet
+    Color::srgb(0.96, 0.46, 0.54), // coral
+    Color::srgb(0.28, 0.84, 0.86), // cyan
+    Color::srgb(0.72, 0.86, 0.34), // lime
+    Color::srgb(0.96, 0.56, 0.82), // rose
+];
+
+fn truncate_portal_label(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -519,6 +620,17 @@ pub fn node_graph_panel_scene() -> impl Scene {
                 GraphGridSurface
                 Pickable::IGNORE
                 --
+                // Non-blocking translucent group backdrop layer (e.g. `while` / `for` loop frames)
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: percent(100),
+                    height: percent(100),
+                }
+                GraphGroupLayer
+                Pickable::IGNORE
+                --
                 // Full-viewport wire layer (sits behind or over cards, non-pickable)
                 Node {
                     position_type: PositionType::Absolute,
@@ -538,6 +650,17 @@ pub fn node_graph_panel_scene() -> impl Scene {
                 }
                 UiTransform::IDENTITY
                 GraphWorldLayer
+                --
+                // Viewport-space overlay holding interactive portal pills for truncated long wires
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: percent(100),
+                    height: percent(100),
+                }
+                GraphWirePortalLayer
+                Pickable::IGNORE
                 --
                 // Floating top-center Breadcrumbs bar (shown when drilled into a folder: Home > RouteA)
                 Node {
@@ -794,6 +917,8 @@ fn on_viewport_press(
     match press.button {
         PointerButton::Primary | PointerButton::Middle => {
             menu.close();
+            view.expanded_portal_target = None;
+            view.hovered_portal_channel = None;
             view.panning = true;
         }
         PointerButton::Secondary => {
@@ -868,6 +993,8 @@ fn on_node_card_press(
         return;
     }
     menu.close();
+    view.expanded_portal_target = None;
+    view.hovered_portal_channel = None;
     if let Ok((card, anim)) = cards.get(press.event_target()) {
         let now = time.elapsed_secs_f64();
         let is_double_click = view
@@ -910,7 +1037,6 @@ fn on_node_card_press(
         view.last_click = Some((card.node_id.clone(), now));
         view.dragging_node = Some(card.node_id.clone());
         view.panning = false;
-        project.select_graph_node(Some(card.node_id.clone()));
         if let Some((start_line, _end_line)) = card.block_line_range {
             if let Some(script_path) = &card.primary_script {
                 project.jump_to_script_line(script_path, start_line);
@@ -918,6 +1044,9 @@ fn on_node_card_press(
         } else if let Some(script_path) = &card.primary_script {
             project.open_script(script_path);
         }
+        // Apply explicit node selection AFTER open_script / jump_to_script_line so the clicked
+        // node in Root, Folder, or Script CFG always stays highlighted.
+        project.select_graph_node(Some(card.node_id.clone()));
         press.propagate(false);
     }
 }
@@ -1034,6 +1163,188 @@ fn on_portal_badge_press(
     }
 }
 
+fn on_wire_portal_over(
+    over: On<PointerOver>,
+    pills: Query<&GraphWirePortalPill>,
+    mut view: ResMut<GraphCanvasView>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if let Ok(pill) = pills.get(over.event_target()) {
+        if pill.is_merged_collapsed {
+            view.hovered_portal_channel = Some(pill.target_channel_key.clone());
+            view.hovered_portal_edge = None;
+        } else {
+            view.hovered_portal_edge = Some(pill.edge_key);
+            view.hovered_portal_channel = None;
+        }
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_wire_portal_out(
+    out: On<PointerOut>,
+    pills: Query<&GraphWirePortalPill>,
+    mut view: ResMut<GraphCanvasView>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if let Ok(pill) = pills.get(out.event_target()) {
+        let mut changed = false;
+        if view.hovered_portal_edge == Some(pill.edge_key) {
+            view.hovered_portal_edge = None;
+            changed = true;
+        }
+        if view.hovered_portal_channel.as_ref() == Some(&pill.target_channel_key) {
+            view.hovered_portal_channel = None;
+            changed = true;
+        }
+        if changed {
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+fn on_wire_portal_press(
+    mut press: On<PointerPress>,
+    pills: Query<&GraphWirePortalPill>,
+    q_cards: Query<(&GraphNodeCard, &GraphNodeAnim)>,
+    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    mut project: ResMut<EditorProject>,
+    mut view: ResMut<GraphCanvasView>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(pill) = pills.get(press.event_target()) else {
+        return;
+    };
+    press.propagate(false);
+
+    // Clicking a collapsed multi-source target pill splits it into individual fanned large pills.
+    if pill.is_merged_collapsed {
+        view.expanded_portal_target = Some(pill.target_channel_key.clone());
+        view.hovered_portal_channel = None;
+        view.hovered_portal_edge = None;
+        redraw.write(RequestRedraw);
+        return;
+    }
+
+    view.hovered_portal_edge = None;
+    view.hovered_portal_channel = None;
+    view.expanded_portal_target = None;
+    let target_id = pill.jump_target_node_id.clone();
+
+    let target_pos = q_cards
+        .iter()
+        .find(|(c, _)| c.node_id == target_id)
+        .map(|(_, anim)| anim.target)
+        .or_else(|| {
+            active_display_graph(&project)
+                .node(&target_id)
+                .map(|n| n.position)
+        });
+
+    if let Some(pos) = target_pos {
+        let vp_size = q_vp
+            .single()
+            .map(|c| c.size() * c.inverse_scale_factor())
+            .unwrap_or(Vec2::new(720.0, 340.0));
+        view.target_zoom = view.target_zoom.clamp(0.75, 1.10);
+        let center_world = pos + Vec2::new(118.0, 64.0);
+        view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+    }
+    project.select_graph_node(Some(target_id));
+    redraw.write(RequestRedraw);
+}
+
+fn on_reroute_dot_over(
+    over: On<PointerOver>,
+    dots: Query<&GraphRerouteDot>,
+    mut view: ResMut<GraphCanvasView>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if let Ok(dot) = dots.get(over.event_target())
+        && dot.portal_count > 0
+    {
+        view.hovered_portal_channel = Some(dot.target_channel_key.clone());
+        view.hovered_portal_edge = None;
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_reroute_dot_out(
+    out: On<PointerOut>,
+    dots: Query<&GraphRerouteDot>,
+    mut view: ResMut<GraphCanvasView>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if let Ok(dot) = dots.get(out.event_target())
+        && view.hovered_portal_channel.as_ref() == Some(&dot.target_channel_key)
+    {
+        view.hovered_portal_channel = None;
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_reroute_dot_press(
+    mut press: On<PointerPress>,
+    dots: Query<&GraphRerouteDot>,
+    q_cards: Query<(&GraphNodeCard, &GraphNodeAnim)>,
+    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    mut project: ResMut<EditorProject>,
+    mut view: ResMut<GraphCanvasView>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(dot) = dots.get(press.event_target()) else {
+        return;
+    };
+    if dot.portal_count == 0 {
+        return;
+    }
+    press.propagate(false);
+    if dot.portal_count >= 2 {
+        // Toggle expanded/split large source pills fanning into this Reroute dot.
+        if view.expanded_portal_target.as_ref() == Some(&dot.target_channel_key) {
+            view.expanded_portal_target = None;
+        } else {
+            view.expanded_portal_target = Some(dot.target_channel_key.clone());
+        }
+        view.hovered_portal_channel = None;
+        view.hovered_portal_edge = None;
+        redraw.write(RequestRedraw);
+        return;
+    }
+    // Single portal attached to a multi-input Reroute dot: jump straight to its source.
+    if let Some(target_id) = dot.single_portal_source_id.clone() {
+        view.hovered_portal_channel = None;
+        view.hovered_portal_edge = None;
+        view.expanded_portal_target = None;
+        let target_pos = q_cards
+            .iter()
+            .find(|(c, _)| c.node_id == target_id)
+            .map(|(_, anim)| anim.target)
+            .or_else(|| {
+                active_display_graph(&project)
+                    .node(&target_id)
+                    .map(|n| n.position)
+            });
+        if let Some(pos) = target_pos {
+            let vp_size = q_vp
+                .single()
+                .map(|c| c.size() * c.inverse_scale_factor())
+                .unwrap_or(Vec2::new(720.0, 340.0));
+            view.target_zoom = view.target_zoom.clamp(0.75, 1.10);
+            let center_world = pos + Vec2::new(118.0, 64.0);
+            view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+        }
+        project.select_graph_node(Some(target_id));
+        redraw.write(RequestRedraw);
+    }
+}
+
 fn on_breadcrumb_home_press(
     mut press: On<PointerPress>,
     mut project: ResMut<EditorProject>,
@@ -1146,6 +1457,12 @@ fn handle_graph_shortcuts(
     }
     if keys.just_pressed(KeyCode::Escape) && menu.open {
         menu.close();
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) && view.expanded_portal_target.is_some() {
+        view.expanded_portal_target = None;
+        view.hovered_portal_channel = None;
+        view.hovered_portal_edge = None;
         return;
     }
     if focus.get().is_some_and(|e| editable.contains(e)) {
@@ -1329,7 +1646,7 @@ fn animate_graph_camera_and_nodes(
         }
     }
 
-    if animating {
+    if animating || view.hovered_portal_edge.is_some() || view.hovered_portal_channel.is_some() {
         redraw.write(RequestRedraw);
     }
 }
@@ -1621,15 +1938,18 @@ fn animate_playing_node_pulse(
         return;
     }
     let now = time.elapsed_secs();
-    // Pace idle breathing pulse to ~20 Hz instead of pinning the GPU on huge graphs.
-    if (now - *last_tick) < (1.0 / 20.0) {
+    // Pace idle breathing pulse & flowing wire dash animation to ~30 Hz without pegging GPU.
+    if (now - *last_tick) < (1.0 / 30.0) {
         return;
     }
     let pulse = 0.72 + 0.28 * (now * 3.0).sin();
-    let mut has_visible_playing = false;
+    let mut needs_animation_tick = false;
     for (card, vis, mut border) in &mut q_cards {
-        if card.is_playing && *vis != Visibility::Hidden {
-            has_visible_playing = true;
+        if *vis == Visibility::Hidden {
+            continue;
+        }
+        if card.is_playing {
+            needs_animation_tick = true;
             let c = colors::GRAPH_NODE_ACTIVE_BORDER.to_srgba();
             *border = BorderColor::all(Color::srgba(
                 (c.red * (0.85 + 0.20 * pulse)).min(1.0),
@@ -1637,9 +1957,12 @@ fn animate_playing_node_pulse(
                 (c.blue * (0.85 + 0.20 * pulse)).min(1.0),
                 0.78 + 0.22 * pulse,
             ));
+        } else if card.is_selected {
+            // Selected nodes animate connected wire dashes & traveling highlight pulses.
+            needs_animation_tick = true;
         }
     }
-    if has_visible_playing {
+    if needs_animation_tick {
         *last_tick = now;
         redraw.write(RequestRedraw);
     }
@@ -1688,13 +2011,20 @@ fn active_display_graph(project: &EditorProject) -> StoryGraph {
     graph
 }
 
+#[derive(SystemParam)]
+struct GraphLayerEntities<'w, 's> {
+    world: Query<'w, 's, Entity, With<GraphWorldLayer>>,
+    groups: Query<'w, 's, Entity, With<GraphGroupLayer>>,
+    wires: Query<'w, 's, Entity, With<GraphWireLayer>>,
+    portals: Query<'w, 's, Entity, With<GraphWirePortalLayer>>,
+}
+
 fn rebuild_graph_ui_on_change(
     project: Res<EditorProject>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     mut sync: ResMut<GraphSyncState>,
     mut view: ResMut<GraphCanvasView>,
-    q_world: Query<Entity, With<GraphWorldLayer>>,
-    q_wires: Query<Entity, With<GraphWireLayer>>,
+    layers: GraphLayerEntities,
     mut q_breadcrumbs: Query<(Entity, &mut Node), With<GraphBreadcrumbBar>>,
     q_minimap: Query<Entity, With<GraphMinimapSurface>>,
     mut q_call_toggle_icon: Query<
@@ -1728,10 +2058,16 @@ fn rebuild_graph_ui_on_change(
     if sync.last_graph_revision == project.graph_revision {
         return;
     }
-    let Ok(world_entity) = q_world.single() else {
+    let Ok(world_entity) = layers.world.single() else {
         return;
     };
-    let Ok(wire_layer_entity) = q_wires.single() else {
+    let Ok(group_layer_entity) = layers.groups.single() else {
+        return;
+    };
+    let Ok(wire_layer_entity) = layers.wires.single() else {
+        return;
+    };
+    let Ok(portal_layer_entity) = layers.portals.single() else {
         return;
     };
     let runtime_script = runtime_status
@@ -1874,7 +2210,86 @@ fn rebuild_graph_ui_on_change(
     }
 
     commands.entity(world_entity).despawn_children();
+    commands.entity(group_layer_entity).despawn_children();
     commands.entity(wire_layer_entity).despawn_children();
+    commands.entity(portal_layer_entity).despawn_children();
+    view.hovered_portal_edge = None;
+    view.hovered_portal_channel = None;
+    view.expanded_portal_target = None;
+
+    // 0. Spawn non-blocking translucent loop/group backdrop frames (outermost first).
+    for (g_idx, group) in display_graph.groups.iter().enumerate() {
+        let mut max_nested_depth = group.depth;
+        for (other_idx, other) in display_graph.groups.iter().enumerate() {
+            if other_idx != g_idx
+                && other.depth > group.depth
+                && other
+                    .member_node_ids
+                    .iter()
+                    .all(|id| group.member_node_ids.contains(id))
+            {
+                max_nested_depth = max_nested_depth.max(other.depth);
+            }
+        }
+        let extra_nesting_levels = max_nested_depth.saturating_sub(group.depth);
+        let accent = match group.kind {
+            GraphGroupKind::Loop => colors::CALL_CYAN,
+        };
+        let fill_alpha = (0.055 + group.depth as f32 * 0.03).min(0.16);
+        let border_alpha = (0.36 + group.depth as f32 * 0.12).min(0.72);
+        let title_text = group.title.clone();
+        let frame = commands
+            .spawn_scene(bsn! {
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: px(10),
+                    height: px(10),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::FlexStart,
+                    padding: UiRect::all(px(6)),
+                    border: UiRect::all(px(1.5)),
+                    border_radius: BorderRadius::all(px(10)),
+                }
+                Visibility::Hidden
+                BackgroundColor({accent.with_alpha(fill_alpha)})
+                BorderColor::all(accent.with_alpha(border_alpha))
+                Pickable::IGNORE
+                GraphGroupFrameView {
+                    extra_nesting_levels: {extra_nesting_levels},
+                    member_node_ids: {group.member_node_ids.clone()},
+                }
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(5),
+                        padding: UiRect::axes(px(7), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(5)),
+                    }
+                    BackgroundColor({Color::srgba(0.09, 0.115, 0.14, 0.86)})
+                    BorderColor::all(accent.with_alpha(0.45))
+                    Pickable::IGNORE
+                    Children [
+                        @{icons::icon(Icon::Repeat, 11.0, accent)}
+                        --
+                        Text({title_text})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(10.5),
+                        }
+                        TextColor({accent})
+                        Pickable::IGNORE
+                    ]
+                ]
+            })
+            .id();
+        commands.entity(group_layer_entity).add_child(frame);
+    }
 
     let active_cmd_line = if let GraphScope::Script(ref scope_path) = project.graph_scope
         && project.active_tab.as_deref() == Some(scope_path.as_str())
@@ -1893,10 +2308,17 @@ fn rebuild_graph_ui_on_change(
     };
 
     // 1. Spawn Script, Folder, or Level-3 Basic Block node cards inside GraphWorldLayer.
+    let explicit_sel_in_scope = project
+        .selected_graph_node
+        .as_deref()
+        .is_some_and(|sel| display_graph.node(sel).is_some());
     for node in &display_graph.nodes {
         let is_selected = if in_script_scope {
-            selected_block_from_cmd == Some(node.id.as_str())
-                || project.selected_graph_node.as_deref() == Some(node.id.as_str())
+            if explicit_sel_in_scope {
+                project.selected_graph_node.as_deref() == Some(node.id.as_str())
+            } else {
+                selected_block_from_cmd == Some(node.id.as_str())
+            }
         } else {
             project.selected_graph_node.as_deref() == Some(node.id.as_str())
         };
@@ -1926,16 +2348,28 @@ fn rebuild_graph_ui_on_change(
         commands.entity(world_entity).add_child(card);
     }
 
-    // 2. Spawn GPU cubic Bezier wire nodes inside GraphWireLayer.
-    for edge in &display_graph.edges {
+    // 2. Spawn GPU cubic Bezier wire nodes inside GraphWireLayer + paired portal stubs/pills.
+    let node_titles: std::collections::HashMap<&str, &str> = display_graph
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.title.as_str()))
+        .collect();
+
+    let mut incoming_target_counts: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+
+    for (edge_key, edge) in display_graph.edges.iter().enumerate() {
         if !in_script_scope && edge.is_call && !edge.is_sequence_chain && !project.show_call_wires {
             continue;
         }
+        *incoming_target_counts
+            .entry((edge.target_node_id.clone(), edge.target_script.clone()))
+            .or_default() += 1;
         let highlighted = project.selected_graph_node.as_deref().is_some_and(|sel| {
             sel == edge.source_node_id || sel == edge.target_node_id
         });
         let (color, width, dash_count, dash_ratio) =
-            wire_style_params(edge.is_call, edge.conditional, highlighted, 220.0, 1.0);
+            wire_style_params(edge.is_call, edge.conditional, highlighted, 220.0, 1.0, 1.0);
         let mat_handle = wire_materials.add(ConnectionMaterial {
             color,
             width,
@@ -1957,29 +2391,283 @@ fn rebuild_graph_ui_on_change(
                 MaterialNode(mat_handle),
                 Pickable::IGNORE,
                 GraphWireView {
+                    edge_key,
+                    role: WireRole::Full,
                     source_node_id: edge.source_node_id.clone(),
                     source_port_index: edge.source_port_index,
                     target_node_id: edge.target_node_id.clone(),
                     target_script: edge.target_script.clone(),
                     conditional: edge.conditional,
                     is_call: edge.is_call,
-                    fade_exit: false,
+                    was_truncated: false,
                 },
             ))
             .id();
         commands.entity(wire_layer_entity).add_child(wire);
+
+        // Paired source & target fading stubs used when this wire is auto-truncated.
+        for (role, fade_end) in [
+            (WireRole::PortalSourceStub, 1.0_f32),
+            (WireRole::PortalTargetStub, -1.0_f32),
+        ] {
+            let stub_mat = wire_materials.add(ConnectionMaterial {
+                color,
+                width,
+                dash_count: 0.0,
+                dash_ratio,
+                fade_end,
+                ..default()
+            });
+            let stub = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        top: px(0),
+                        width: px(2),
+                        height: px(2),
+                        ..default()
+                    },
+                    Visibility::Hidden,
+                    MaterialNode(stub_mat),
+                    Pickable::IGNORE,
+                    GraphWireView {
+                        edge_key,
+                        role,
+                        source_node_id: edge.source_node_id.clone(),
+                        source_port_index: edge.source_port_index,
+                        target_node_id: edge.target_node_id.clone(),
+                        target_script: edge.target_script.clone(),
+                        conditional: edge.conditional,
+                        is_call: edge.is_call,
+                        was_truncated: false,
+                    },
+                ))
+                .id();
+            commands.entity(wire_layer_entity).add_child(stub);
+        }
+
+        // Paired interactive Portal pills (hidden via Display::None unless this wire is truncated).
+        let src_title = node_titles
+            .get(edge.source_node_id.as_str())
+            .copied()
+            .unwrap_or(edge.source_node_id.as_str());
+        let dst_title = node_titles
+            .get(edge.target_node_id.as_str())
+            .copied()
+            .unwrap_or(edge.target_node_id.as_str());
+        let src_partner_label = truncate_portal_label(dst_title, 11);
+        let dst_partner_label = truncate_portal_label(src_title, 11);
+        let default_accent = PORTAL_PALETTE[edge_key % PORTAL_PALETTE.len()];
+
+        // Source-end pill: [ ●  1 → target ]
+        let src_pill = commands
+            .spawn_scene(bsn! {
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    height: px(20),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(5),
+                    padding: UiRect::axes(px(6), px(0)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(10)),
+                }
+                BackgroundColor({Color::srgba(0.11, 0.125, 0.148, 0.94)})
+                BorderColor::all(default_accent.with_alpha(0.68))
+                GraphWirePortalPill {
+                    edge_key: {edge_key},
+                    is_source_end: true,
+                    jump_target_node_id: {edge.target_node_id.clone()},
+                    target_channel_key: {(edge.target_node_id.clone(), edge.target_script.clone())},
+                    is_merged_collapsed: false,
+                }
+                Tooltip("Jump to Target Node")
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_wire_portal_over)
+                on(on_wire_portal_out)
+                on(on_wire_portal_press)
+                Children [
+                    Node {
+                        width: px(8),
+                        height: px(8),
+                        flex_shrink: 0.0,
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({default_accent})
+                    PortalPillDot { edge_key: {edge_key} }
+                    Pickable::IGNORE
+                    --
+                    Text({format!("→ {src_partner_label}")})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY.with_alpha(0.92)})
+                    PortalPillText {
+                        edge_key: {edge_key},
+                        is_source_end: true,
+                        is_call: {edge.is_call},
+                        partner_label: {src_partner_label},
+                    }
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(portal_layer_entity).add_child(src_pill);
+
+        // Target-end pill: [ source ← 1  ● ]
+        let dst_pill = commands
+            .spawn_scene(bsn! {
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    height: px(20),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(5),
+                    padding: UiRect::axes(px(6), px(0)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(10)),
+                }
+                BackgroundColor({Color::srgba(0.11, 0.125, 0.148, 0.94)})
+                BorderColor::all(default_accent.with_alpha(0.68))
+                GraphWirePortalPill {
+                    edge_key: {edge_key},
+                    is_source_end: false,
+                    jump_target_node_id: {edge.source_node_id.clone()},
+                    target_channel_key: {(edge.target_node_id.clone(), edge.target_script.clone())},
+                    is_merged_collapsed: false,
+                }
+                Tooltip("Jump to Source Node")
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_wire_portal_over)
+                on(on_wire_portal_out)
+                on(on_wire_portal_press)
+                Children [
+                    Text({format!("{dst_partner_label} ←")})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY.with_alpha(0.92)})
+                    PortalPillText {
+                        edge_key: {edge_key},
+                        is_source_end: false,
+                        is_call: {edge.is_call},
+                        partner_label: {dst_partner_label},
+                    }
+                    Pickable::IGNORE
+                    --
+                    Node {
+                        width: px(8),
+                        height: px(8),
+                        flex_shrink: 0.0,
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({default_accent})
+                    PortalPillDot { edge_key: {edge_key} }
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(portal_layer_entity).add_child(dst_pill);
+    }
+
+    // 2a. Spawn a Blender-style Reroute Node (circular dot + single trunk wire) for every
+    //     target input anchor receiving >= 2 incoming edges.
+    for (ch_idx, (channel_key, count)) in incoming_target_counts.into_iter().enumerate() {
+        if count < 2 {
+            continue;
+        }
+        let trunk_mat = wire_materials.add(ConnectionMaterial::default());
+        let trunk = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: px(2),
+                    height: px(2),
+                    ..default()
+                },
+                Visibility::Hidden,
+                MaterialNode(trunk_mat),
+                Pickable::IGNORE,
+                GraphWireView {
+                    edge_key: usize::MAX / 4 + ch_idx,
+                    role: WireRole::RerouteTrunk,
+                    source_node_id: String::new(),
+                    source_port_index: 0,
+                    target_node_id: channel_key.0.clone(),
+                    target_script: channel_key.1.clone(),
+                    conditional: false,
+                    is_call: false,
+                    was_truncated: false,
+                },
+            ))
+            .id();
+        commands.entity(wire_layer_entity).add_child(trunk);
+
+        let reroute_dot = commands
+            .spawn_scene(bsn! {
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: px(10),
+                    height: px(10),
+                    display: Display::None,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(px(2)),
+                    border_radius: BorderRadius::all(px(5)),
+                }
+                BackgroundColor({Color::srgba(0.11, 0.125, 0.148, 0.96)})
+                BorderColor::all(colors::WIRE_DIRECT)
+                GraphRerouteDot {
+                    target_channel_key: {channel_key.clone()},
+                    portal_count: 0,
+                    single_portal_source_id: None,
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_reroute_dot_over)
+                on(on_reroute_dot_out)
+                on(on_reroute_dot_press)
+                Children [
+                    Text("")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    RerouteDotText {
+                        target_channel_key: {channel_key},
+                    }
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(portal_layer_entity).add_child(reroute_dot);
     }
 
     // 2b. In Level-3 Script CFG, spawn fading outward exit rays for blocks that jump/call external scripts.
     if in_script_scope {
+        let mut exit_key = usize::MAX / 2;
         for node in &display_graph.nodes {
             for port in &node.outgoing_ports {
                 if !port.is_entry_target {
                     continue;
                 }
+                exit_key += 1;
                 let highlighted = project.selected_graph_node.as_deref() == Some(node.id.as_str());
                 let (color, width, dash_count, dash_ratio) =
-                    wire_style_params(port.is_call, port.conditional, highlighted, 140.0, 1.0);
+                    wire_style_params(port.is_call, port.conditional, highlighted, 140.0, 1.0, 1.0);
                 let mat_handle = wire_materials.add(ConnectionMaterial {
                     color,
                     width,
@@ -2002,13 +2690,15 @@ fn rebuild_graph_ui_on_change(
                         MaterialNode(mat_handle),
                         Pickable::IGNORE,
                         GraphWireView {
+                            edge_key: exit_key,
+                            role: WireRole::ExternalExit,
                             source_node_id: node.id.clone(),
                             source_port_index: port.port_index,
                             target_node_id: port.target_node_id.clone(),
                             target_script: port.target_script.clone(),
                             conditional: port.conditional,
                             is_call: port.is_call,
-                            fade_exit: true,
+                            was_truncated: false,
                         },
                     ))
                     .id();
@@ -2176,8 +2866,10 @@ fn sync_graph_selection_and_playing_styles(
         None
     };
 
-    if sync.last_selected_node == project.selected_graph_node
-        && sync.last_selected_cmd == project.selected_command
+    let node_changed = sync.last_selected_node != project.selected_graph_node;
+    let cmd_changed = sync.last_selected_cmd != project.selected_command;
+    if !node_changed
+        && !cmd_changed
         && sync.last_active_tab == project.active_tab
         && sync.last_runtime_script.as_deref() == runtime_script
         && sync.last_runtime_line == effective_rt_line
@@ -2202,8 +2894,12 @@ fn sync_graph_selection_and_playing_styles(
 
     let mut narrowest_sel_block: Option<(usize, String)> = None;
     let mut narrowest_rt_block: Option<(usize, String)> = None;
+    let mut explicit_node_exists = false;
     if in_script_scope {
         for (card, _, _) in &q_cards {
+            if project.selected_graph_node.as_deref() == Some(card.node_id.as_str()) {
+                explicit_node_exists = true;
+            }
             if let Some((start_line, end_line)) = card.block_line_range {
                 let span_len = end_line.saturating_sub(start_line);
                 if let Some(sel_line) = selected_cmd_line
@@ -2230,16 +2926,28 @@ fn sync_graph_selection_and_playing_styles(
     let active_sel_block_id = narrowest_sel_block.map(|(_, id)| id);
     let active_rt_block_id = narrowest_rt_block.map(|(_, id)| id);
 
+    let effective_script_sel_id: Option<&str> = if in_script_scope {
+        if node_changed && explicit_node_exists {
+            // User explicitly clicked a block card or jumped via a portal.
+            project.selected_graph_node.as_deref()
+        } else if cmd_changed {
+            // User clicked a command row in the Command List -> sync to enclosing Basic Block.
+            active_sel_block_id
+                .as_deref()
+                .or_else(|| explicit_node_exists.then(|| project.selected_graph_node.as_deref()).flatten())
+        } else if explicit_node_exists {
+            project.selected_graph_node.as_deref()
+        } else {
+            active_sel_block_id.as_deref()
+        }
+    } else {
+        project.selected_graph_node.as_deref()
+    };
+
     let mut playing_node_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut selected_node_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (mut card, mut style, mut border) in &mut q_cards {
-        let is_selected = if in_script_scope {
-            active_sel_block_id.as_deref() == Some(card.node_id.as_str())
-                || (active_sel_block_id.is_none()
-                    && project.selected_graph_node.as_deref() == Some(card.node_id.as_str()))
-        } else {
-            project.selected_graph_node.as_deref() == Some(card.node_id.as_str())
-        };
+        let is_selected = effective_script_sel_id == Some(card.node_id.as_str());
         let is_playing = if in_script_scope {
             active_rt_block_id.as_deref() == Some(card.node_id.as_str())
         } else {
@@ -2321,10 +3029,17 @@ fn wire_style_params(
     highlighted: bool,
     approx_len_px: f32,
     scale_factor: f32,
+    zoom: f32,
 ) -> (Vec4, f32, f32, f32) {
-    let base_width = if highlighted { 2.7 } else { 2.1 } * scale_factor;
+    let logical_width = if highlighted {
+        (2.7 * zoom).clamp(1.4, 4.6)
+    } else {
+        (2.1 * zoom).clamp(1.1, 3.8)
+    };
+    let base_width = logical_width * scale_factor;
+    let dash_scale = (zoom * scale_factor).max(0.35 * scale_factor);
     if is_call {
-        let dash_period = (11.0 * scale_factor).max(6.0);
+        let dash_period = (11.0 * dash_scale).max(4.5 * scale_factor);
         let dashes = (approx_len_px / dash_period).clamp(4.0, 80.0);
         let col = if highlighted {
             colors::GRAPH_NODE_SELECTED_BORDER
@@ -2333,7 +3048,7 @@ fn wire_style_params(
         };
         (color_to_linear_vec4(col), base_width, dashes, 0.48)
     } else if conditional {
-        let dash_period = (14.0 * scale_factor).max(8.0);
+        let dash_period = (14.0 * dash_scale).max(5.5 * scale_factor);
         let dashes = (approx_len_px / dash_period).clamp(4.0, 64.0);
         let col = if highlighted {
             colors::GRAPH_NODE_SELECTED_BORDER
@@ -2937,29 +3652,558 @@ fn spawn_graph_node_card(
     card
 }
 
-/// Runs in `PostUpdate` right after `UiSystems::Layout` so every Bezier wire matches
-/// the exact physical-pixel centers of its output and input port dots on the same frame,
-/// while culling offscreen wires and shrinking each wire quad to its tight Bezier bounding box.
+struct TruncatedEdgeMeta {
+    src_center: Vec2,
+    dst_center: Vec2,
+    src_card_rect: Option<(Vec2, Vec2)>,
+    dst_card_rect: Option<(Vec2, Vec2)>,
+    target_channel_key: (String, String),
+    full_curve: (Vec2, Vec2, Vec2, Vec2),
+    src_stub: (Vec2, Vec2, Vec2, Vec2),
+    dst_stub: (Vec2, Vec2, Vec2, Vec2),
+    is_call: bool,
+    conditional: bool,
+    show_target_end: bool,
+    channel_count: usize,
+    channel_expanded: bool,
+    merged_all_call: bool,
+    merged_all_cond: bool,
+    portal_num: usize,
+    accent: Color,
+}
+
+fn eval_cubic(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> Vec2 {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    p0 * (uu * u) + p1 * (3.0 * uu * t) + p2 * (3.0 * u * tt) + p3 * (tt * t)
+}
+
+fn eval_cubic_curvature(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> f32 {
+    let u = 1.0 - t;
+    let d1 = (p1 - p0) * (3.0 * u * u)
+        + (p2 - p1) * (6.0 * u * t)
+        + (p3 - p2) * (3.0 * t * t);
+    let d2 = (p2 - p1 * 2.0 + p0) * (6.0 * u) + (p3 - p2 * 2.0 + p1) * (6.0 * t);
+    let speed = d1.length();
+    if speed < 1e-4 {
+        return 0.0;
+    }
+    (d1.x * d2.y - d1.y * d2.x).abs() / (speed * speed * speed)
+}
+
+fn split_cubic_prefix(
+    p0: Vec2,
+    p1: Vec2,
+    p2: Vec2,
+    p3: Vec2,
+    t: f32,
+) -> (Vec2, Vec2, Vec2, Vec2) {
+    let q0 = p0.lerp(p1, t);
+    let q1 = p1.lerp(p2, t);
+    let q2 = p2.lerp(p3, t);
+    let r0 = q0.lerp(q1, t);
+    let r1 = q1.lerp(q2, t);
+    let s = r0.lerp(r1, t);
+    (p0, q0, r0, s)
+}
+
+fn split_cubic_suffix(
+    p0: Vec2,
+    p1: Vec2,
+    p2: Vec2,
+    p3: Vec2,
+    t: f32,
+) -> (Vec2, Vec2, Vec2, Vec2) {
+    let q0 = p0.lerp(p1, t);
+    let q1 = p1.lerp(p2, t);
+    let q2 = p2.lerp(p3, t);
+    let r0 = q0.lerp(q1, t);
+    let r1 = q1.lerp(q2, t);
+    let s = r0.lerp(r1, t);
+    (s, r1, q2, p3)
+}
+
+fn cubic_approx_len(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2) -> f32 {
+    let chord = p0.distance(p3);
+    let poly = p0.distance(p1) + p1.distance(p2) + p2.distance(p3);
+    (chord + poly) * 0.5
+}
+
+fn compute_normal_wire_dx(src: Vec2, dst: Vec2, world_scale: f32) -> f32 {
+    ((dst.x - src.x).abs() * 0.5).clamp(56.0 * world_scale, 220.0 * world_scale)
+}
+
+/// Computes the full connecting cubic Bezier `(p0, p1, p2, p3)` between `src` and `dst`,
+/// scaled by `world_scale = zoom * scale_factor` so curve shape & curvature are strictly zoom-invariant.
+fn compute_full_wire_bezier(
+    src: Vec2,
+    dst: Vec2,
+    world_scale: f32,
+    target_fan_y: f32,
+) -> (Vec2, Vec2, Vec2, Vec2) {
+    let delta = dst - src;
+    if delta.x >= 0.0 {
+        // Scale horizontal launch by both horizontal and vertical span so near-vertical
+        // long wires clearly protrude past the card's ~18px internal port margin.
+        let eff_span = delta.x.max(delta.y.abs() * 0.42);
+        let dx = (eff_span * 0.38).clamp(110.0 * world_scale, 260.0 * world_scale);
+        let max_dy = dx * 0.32;
+        let dy_hint = (delta.y * 0.14).clamp(-max_dy, max_dy);
+        let p1 = src + Vec2::new(dx, dy_hint);
+        let p2 = dst + Vec2::new(-dx, -dy_hint + target_fan_y);
+        (src, p1, p2, dst)
+    } else {
+        let eff_span = delta.x.abs().max(delta.y.abs() * 0.55);
+        let dx = (eff_span * 0.36).clamp(185.0 * world_scale, 720.0 * world_scale);
+        let dir_y = if delta.y.abs() > 14.0 * world_scale {
+            delta.y.signum()
+        } else {
+            1.0
+        };
+        let max_dy = (dx * 0.34).min(130.0 * world_scale);
+        let dy = (delta.y.abs() * 0.25).clamp(32.0 * world_scale, max_dy);
+        let p1 = src + Vec2::new(dx, dir_y * dy);
+        let p2 = dst + Vec2::new(-dx, -dir_y * dy + target_fan_y);
+        (src, p1, p2, dst)
+    }
+}
+
+/// Curvature-guided prefix cutoff: on low-curvature forward curves stops at `base_len`;
+/// on high-curvature turning curves (such as row-wrap U-turns), extends past the curvature
+/// peak until the curve straightens out into the hidden middle so its exit direction is clear.
+fn find_prefix_stub_t(
+    p0: Vec2,
+    p1: Vec2,
+    p2: Vec2,
+    p3: Vec2,
+    base_len: f32,
+    world_scale: f32,
+) -> f32 {
+    const STEPS: usize = 64;
+    const MAX_T: f32 = 0.28;
+    let is_backward = p3.x < p0.x;
+    let max_elbow_len = base_len * 2.15;
+    let min_x_clear = 46.0 * world_scale;
+    let high_kappa_thresh = 0.0035 / world_scale.max(0.05);
+
+    let mut prev = p0;
+    let mut prev_t = 0.0_f32;
+    let mut accum = 0.0_f32;
+    let mut max_out_x = 0.0_f32;
+    let mut peak_kappa = 0.0_f32;
+    let mut best_linear_t: Option<f32> = None;
+
+    for i in 1..=STEPS {
+        let t = MAX_T * (i as f32 / STEPS as f32);
+        let pt = eval_cubic(p0, p1, p2, p3, t);
+        max_out_x = max_out_x.max(pt.x - p0.x);
+        // Never allow a backward-turning source stub to curl back across its own card's right edge.
+        if i > 1 && pt.x < prev.x && pt.x < p0.x + 24.0 * world_scale {
+            return prev_t.max(0.02);
+        }
+        let seg = prev.distance(pt);
+        let next_accum = accum + seg;
+        let kappa = eval_cubic_curvature(p0, p1, p2, p3, t);
+
+        if best_linear_t.is_none()
+            && next_accum >= base_len
+            && max_out_x >= min_x_clear
+            && seg > 1e-4
+        {
+            let frac = ((base_len - accum) / seg).clamp(0.0, 1.0);
+            best_linear_t = Some(prev_t + (t - prev_t) * frac);
+        }
+
+        if kappa > peak_kappa {
+            peak_kappa = kappa;
+        } else if is_backward
+            && peak_kappa >= high_kappa_thresh
+            && kappa <= peak_kappa * 0.36
+            && next_accum >= base_len * 0.85
+            && max_out_x >= min_x_clear
+        {
+            return t;
+        }
+
+        if !is_backward && let Some(lt) = best_linear_t {
+            return lt;
+        }
+        if next_accum >= max_elbow_len {
+            let frac = ((max_elbow_len - accum) / seg.max(1e-4)).clamp(0.0, 1.0);
+            return prev_t + (t - prev_t) * frac;
+        }
+
+        accum = next_accum;
+        prev = pt;
+        prev_t = t;
+    }
+    best_linear_t.unwrap_or(MAX_T)
+}
+
+/// Curvature-guided suffix cutoff (symmetric to `find_prefix_stub_t`), preserving the full
+/// entry elbow on backward/wrap curves so the incoming flow direction is immediately visible.
+fn find_suffix_stub_t(
+    p0: Vec2,
+    p1: Vec2,
+    p2: Vec2,
+    p3: Vec2,
+    base_len: f32,
+    world_scale: f32,
+) -> f32 {
+    const STEPS: usize = 64;
+    const MIN_T: f32 = 0.72;
+    let is_backward = p3.x < p0.x;
+    let max_elbow_len = base_len * 2.15;
+    let min_x_clear = 46.0 * world_scale;
+    let high_kappa_thresh = 0.0035 / world_scale.max(0.05);
+
+    let mut prev = p3;
+    let mut prev_t = 1.0_f32;
+    let mut accum = 0.0_f32;
+    let mut max_out_x = 0.0_f32;
+    let mut peak_kappa = 0.0_f32;
+    let mut best_linear_t: Option<f32> = None;
+
+    for i in 1..=STEPS {
+        let t = 1.0 - (1.0 - MIN_T) * (i as f32 / STEPS as f32);
+        let pt = eval_cubic(p0, p1, p2, p3, t);
+        max_out_x = max_out_x.max(p3.x - pt.x);
+        // Never allow a backward-turning target stub to curl back across its own card's left edge.
+        if i > 1 && pt.x > prev.x && pt.x > p3.x - 24.0 * world_scale {
+            return prev_t.min(0.98);
+        }
+        let seg = prev.distance(pt);
+        let next_accum = accum + seg;
+        let kappa = eval_cubic_curvature(p0, p1, p2, p3, t);
+
+        if best_linear_t.is_none()
+            && next_accum >= base_len
+            && max_out_x >= min_x_clear
+            && seg > 1e-4
+        {
+            let frac = ((base_len - accum) / seg).clamp(0.0, 1.0);
+            best_linear_t = Some(prev_t - (prev_t - t) * frac);
+        }
+
+        if kappa > peak_kappa {
+            peak_kappa = kappa;
+        } else if is_backward
+            && peak_kappa >= high_kappa_thresh
+            && kappa <= peak_kappa * 0.36
+            && next_accum >= base_len * 0.85
+            && max_out_x >= min_x_clear
+        {
+            return t;
+        }
+
+        if !is_backward && let Some(lt) = best_linear_t {
+            return lt;
+        }
+        if next_accum >= max_elbow_len {
+            let frac = ((max_elbow_len - accum) / seg.max(1e-4)).clamp(0.0, 1.0);
+            return prev_t - (prev_t - t) * frac;
+        }
+
+        accum = next_accum;
+        prev = pt;
+        prev_t = t;
+    }
+    best_linear_t.unwrap_or(MIN_T)
+}
+
+#[derive(Clone, Copy)]
+struct CardOccluderPhys<'a> {
+    node_id: &'a str,
+    center: Vec2,
+    inflated_half: Vec2,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_wire_bezier(
+    p0_phys: Vec2,
+    p1_phys: Vec2,
+    p2_phys: Vec2,
+    p3_phys: Vec2,
+    color: Vec4,
+    width: f32,
+    dash_count: f32,
+    dash_ratio: f32,
+    dash_offset: f32,
+    fade_end: f32,
+    exclude_src_id: &str,
+    exclude_dst_id: &str,
+    card_occluders: &[CardOccluderPhys<'_>],
+    occluder_fade_phys: f32,
+    occluder_corner_cap_phys: f32,
+    occluder_min_alpha: f32,
+    vp_top_left: Vec2,
+    vp_size: Vec2,
+    inv: f32,
+    scale_factor: f32,
+    pad_phys: f32,
+    mat_handle: &Handle<ConnectionMaterial>,
+    style: &mut Node,
+    vis: &mut Visibility,
+    wire_computed: &ComputedNode,
+    wire_tf: &UiGlobalTransform,
+    materials: &mut Assets<ConnectionMaterial>,
+) {
+    let p0_vp = p0_phys - vp_top_left;
+    let p1_vp = p1_phys - vp_top_left;
+    let p2_vp = p2_phys - vp_top_left;
+    let p3_vp = p3_phys - vp_top_left;
+
+    let bb_min = p0_vp.min(p1_vp).min(p2_vp).min(p3_vp) - Vec2::splat(pad_phys);
+    let bb_max = p0_vp.max(p1_vp).max(p2_vp).max(p3_vp) + Vec2::splat(pad_phys);
+
+    if bb_max.x < 0.0 || bb_max.y < 0.0 || bb_min.x > vp_size.x || bb_min.y > vp_size.y {
+        if *vis != Visibility::Hidden {
+            *vis = Visibility::Hidden;
+        }
+        return;
+    }
+    if *vis != Visibility::Inherited {
+        *vis = Visibility::Inherited;
+    }
+
+    let q_min = bb_min.clamp(Vec2::ZERO, vp_size);
+    let q_max = bb_max.clamp(Vec2::ZERO, vp_size);
+    let desired_left = px((q_min.x * inv).floor());
+    let desired_top = px((q_min.y * inv).floor());
+    let desired_w = px(((q_max.x - q_min.x) * inv).ceil().max(2.0));
+    let desired_h = px(((q_max.y - q_min.y) * inv).ceil().max(2.0));
+    if style.left != desired_left
+        || style.top != desired_top
+        || style.width != desired_w
+        || style.height != desired_h
+    {
+        style.left = desired_left;
+        style.top = desired_top;
+        style.width = desired_w;
+        style.height = desired_h;
+    }
+
+    let quad_top_left = if wire_computed.size().x > 0.0 && wire_computed.size().y > 0.0 {
+        wire_tf.to_scale_angle_translation().2 - wire_computed.size() * 0.5
+    } else {
+        vp_top_left + q_min
+    };
+    let p0 = p0_phys - quad_top_left;
+    let p1 = p1_phys - quad_top_left;
+    let p2 = p2_phys - quad_top_left;
+    let p3 = p3_phys - quad_top_left;
+    let feather = 1.0 * scale_factor;
+
+    // Collect up to 8 unrelated node cards whose inflated capsule + fade envelope intersects this wire's bbox.
+    let bb_min_phys = vp_top_left + q_min;
+    let bb_max_phys = vp_top_left + q_max;
+    let wire_mid_phys = eval_cubic(p0_phys, p1_phys, p2_phys, p3_phys, 0.5);
+    let mut hits: Vec<(f32, Vec4)> = Vec::new();
+    for occ in card_occluders {
+        if occ.node_id == exclude_src_id || occ.node_id == exclude_dst_id {
+            continue;
+        }
+        let reach = occ.inflated_half + Vec2::splat(occluder_fade_phys);
+        if occ.center.x + reach.x < bb_min_phys.x
+            || occ.center.x - reach.x > bb_max_phys.x
+            || occ.center.y + reach.y < bb_min_phys.y
+            || occ.center.y - reach.y > bb_max_phys.y
+        {
+            continue;
+        }
+        let local_center = occ.center - quad_top_left;
+        let dist2 = occ.center.distance_squared(wire_mid_phys);
+        hits.push((
+            dist2,
+            Vec4::new(
+                local_center.x,
+                local_center.y,
+                occ.inflated_half.x,
+                occ.inflated_half.y,
+            ),
+        ));
+    }
+    if hits.len() > MAX_WIRE_OCCLUDERS {
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        hits.truncate(MAX_WIRE_OCCLUDERS);
+    }
+    let occluder_count = hits.len() as f32;
+    let mut occluders = [Vec4::ZERO; MAX_WIRE_OCCLUDERS];
+    for (slot, (_, v)) in occluders.iter_mut().zip(hits.into_iter()) {
+        *slot = v;
+    }
+    let occluder_extra = Vec4::new(occluder_min_alpha, occluder_corner_cap_phys, 0.0, 0.0);
+
+    if let Some(existing) = materials.get(mat_handle) {
+        let same_occs = (existing.occluder_count - occluder_count).abs() < 0.01
+            && (existing.occluder_fade - occluder_fade_phys).abs() < 0.05
+            && existing.occluder_extra.distance_squared(occluder_extra) < 0.01
+            && existing
+                .occluders
+                .iter()
+                .zip(occluders.iter())
+                .take(occluder_count as usize)
+                .all(|(a, b)| a.distance_squared(*b) < 0.04);
+        let same = same_occs
+            && existing.p0.distance_squared(p0) < 0.01
+            && existing.p1.distance_squared(p1) < 0.01
+            && existing.p2.distance_squared(p2) < 0.01
+            && existing.p3.distance_squared(p3) < 0.01
+            && existing.color.distance_squared(color) < 1e-5
+            && (existing.width - width).abs() < 0.01
+            && (existing.dash_count - dash_count).abs() < 0.01
+            && (existing.dash_ratio - dash_ratio).abs() < 0.01
+            && (existing.dash_offset - dash_offset).abs() < 0.005
+            && (existing.fade_end - fade_end).abs() < 0.01;
+        if same {
+            return;
+        }
+    }
+
+    if let Some(mut mat) = materials.get_mut(mat_handle) {
+        mat.p0 = p0;
+        mat.p1 = p1;
+        mat.p2 = p2;
+        mat.p3 = p3;
+        mat.color = color;
+        mat.width = width;
+        mat.feather = feather;
+        mat.dash_count = dash_count;
+        mat.dash_ratio = dash_ratio;
+        mat.dash_offset = dash_offset;
+        mat.fade_end = fade_end;
+        mat.occluder_count = occluder_count;
+        mat.occluder_fade = occluder_fade_phys;
+        mat.occluder_extra = occluder_extra;
+        mat.occluders = occluders;
+    }
+}
+
+struct RerouteNodeMeta {
+    reroute_pos: Vec2,
+    dst_center: Vec2,
+    all_call: bool,
+    all_cond: bool,
+    any_selected: bool,
+    any_playing: bool,
+    portal_count: usize,
+    portal_num: usize,
+    portal_accent: Color,
+    single_portal_source_id: Option<String>,
+}
+
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+struct WireOverlayQueries<'w, 's> {
+    pills: Query<
+        'w,
+        's,
+        (
+            &'static mut GraphWirePortalPill,
+            &'static mut Node,
+            &'static mut BackgroundColor,
+            &'static mut BorderColor,
+            &'static ComputedNode,
+        ),
+        (
+            Without<GraphViewport>,
+            Without<GraphWireView>,
+            Without<PortalPillDot>,
+            Without<GraphGroupFrameView>,
+            Without<GraphNodeCard>,
+            Without<GraphRerouteDot>,
+        ),
+    >,
+    pill_dots: Query<
+        'w,
+        's,
+        (&'static PortalPillDot, &'static mut BackgroundColor),
+        (
+            Without<GraphWirePortalPill>,
+            Without<GraphWireView>,
+            Without<GraphGroupFrameView>,
+            Without<GraphNodeCard>,
+            Without<GraphRerouteDot>,
+        ),
+    >,
+    pill_texts: Query<'w, 's, (&'static PortalPillText, &'static mut Text), Without<RerouteDotText>>,
+    reroutes: Query<
+        'w,
+        's,
+        (
+            &'static mut GraphRerouteDot,
+            &'static mut Node,
+            &'static mut BackgroundColor,
+            &'static mut BorderColor,
+        ),
+        (
+            Without<GraphViewport>,
+            Without<GraphWireView>,
+            Without<GraphWirePortalPill>,
+            Without<PortalPillDot>,
+            Without<GraphGroupFrameView>,
+            Without<GraphNodeCard>,
+        ),
+    >,
+    reroute_texts: Query<
+        'w,
+        's,
+        (&'static RerouteDotText, &'static mut Text),
+        Without<PortalPillText>,
+    >,
+}
+
+/// Runs in `PostUpdate` right after `UiSystems::Layout` so every Bezier wire, Reroute dot,
+/// and portal badge matches the exact physical-pixel centers of its port dots on the same frame.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_wire_endpoints(
-    project: Res<EditorProject>,
     view: Res<GraphCanvasView>,
-    runtime_status: Option<Res<RuntimeControlStatus>>,
     time: Res<Time>,
     mut materials: ResMut<Assets<ConnectionMaterial>>,
     mut q_wires: Query<
         (
-            &GraphWireView,
+            &mut GraphWireView,
             &MaterialNode<ConnectionMaterial>,
             &mut Node,
             &mut Visibility,
             &ComputedNode,
             &UiGlobalTransform,
         ),
-        Without<GraphViewport>,
+        (
+            Without<GraphViewport>,
+            Without<GraphWirePortalPill>,
+            Without<PortalPillDot>,
+            Without<GraphGroupFrameView>,
+            Without<GraphNodeCard>,
+            Without<GraphRerouteDot>,
+        ),
+    >,
+    mut overlays: WireOverlayQueries,
+    mut q_group_frames: Query<
+        (&GraphGroupFrameView, &mut Node, &mut Visibility),
+        (
+            Without<GraphViewport>,
+            Without<GraphWireView>,
+            Without<GraphWirePortalPill>,
+            Without<GraphNodeCard>,
+            Without<GraphRerouteDot>,
+        ),
+    >,
+    q_cards: Query<
+        (&GraphNodeCard, &ComputedNode, &UiGlobalTransform),
+        (
+            Without<GraphViewport>,
+            Without<GraphWireView>,
+            Without<GraphWirePortalPill>,
+            Without<GraphGroupFrameView>,
+            Without<GraphRerouteDot>,
+        ),
     >,
     q_outputs: Query<(&GraphOutputPortAnchor, &UiGlobalTransform)>,
     q_inputs: Query<(&GraphInputPortAnchor, &UiGlobalTransform)>,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let Ok((vp_computed, vp_tf)) = q_vp.single() else {
         return;
@@ -2972,13 +4216,91 @@ fn update_wire_endpoints(
     let vp_top_left = vp_center - vp_size * 0.5;
     let inv = vp_computed.inverse_scale_factor();
     let scale_factor = if inv > 0.0 { 1.0 / inv } else { 1.0 };
-    let playing_node_id = runtime_status
-        .as_deref()
-        .and_then(|s| s.current_script.as_deref())
-        .and_then(|script| project.graph.node_for_script(script));
     let elapsed = time.elapsed_secs();
 
-    // Index port anchors once per frame in O(N + P) so wire tracking stays O(W) on 100+ node graphs.
+    // Index live card selection, playing state, physical AABBs, and inflated capsule occluders.
+    let zoom = view.zoom.max(MIN_ZOOM);
+    let occ_pad_x = 12.0 * zoom * scale_factor;
+    let occ_pad_y = 14.0 * zoom * scale_factor;
+    let occ_fade_phys = 40.0 * zoom * scale_factor;
+    let occ_corner_cap_phys = 3.2 * occ_pad_x;
+
+    let mut selected_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut playing_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut card_rects: std::collections::HashMap<&str, (Vec2, Vec2)> =
+        std::collections::HashMap::new();
+    let mut card_occluders: Vec<CardOccluderPhys<'_>> = Vec::new();
+    for (card, computed, tf) in &q_cards {
+        if card.is_selected {
+            selected_ids.insert(card.node_id.as_str());
+        }
+        if card.is_playing {
+            playing_ids.insert(card.node_id.as_str());
+        }
+        let sz = computed.size();
+        if sz.x > 1.0 && sz.y > 1.0 {
+            let (scale, _a, center) = tf.to_scale_angle_translation();
+            let half = Vec2::new(sz.x * scale.x.abs(), sz.y * scale.y.abs()) * 0.5;
+            card_rects.insert(card.node_id.as_str(), (center - half, center + half));
+            card_occluders.push(CardOccluderPhys {
+                node_id: card.node_id.as_str(),
+                center,
+                inflated_half: half + Vec2::new(occ_pad_x, occ_pad_y),
+            });
+        }
+    }
+
+    // Update non-blocking translucent loop/group backdrop frames around their member cards.
+    for (frame, mut style, mut vis) in &mut q_group_frames {
+        let mut min_p = Vec2::splat(f32::INFINITY);
+        let mut max_p = Vec2::splat(f32::NEG_INFINITY);
+        let mut found = false;
+        for id in &frame.member_node_ids {
+            if let Some(&(tl, br)) = card_rects.get(id.as_str()) {
+                min_p = min_p.min(tl);
+                max_p = max_p.max(br);
+                found = true;
+            }
+        }
+        if !found {
+            if *vis != Visibility::Hidden {
+                *vis = Visibility::Hidden;
+            }
+            continue;
+        }
+        let nest = frame.extra_nesting_levels as f32;
+        let pad_side = (18.0 + nest * 12.0) * zoom * scale_factor;
+        let pad_bottom = (16.0 + nest * 12.0) * zoom * scale_factor;
+        let pad_top = (36.0 + nest * 24.0) * zoom * scale_factor;
+        let f_min = (min_p - Vec2::new(pad_side, pad_top)) - vp_top_left;
+        let f_max = (max_p + Vec2::new(pad_side, pad_bottom)) - vp_top_left;
+
+        if f_max.x < 0.0 || f_max.y < 0.0 || f_min.x > vp_size.x || f_min.y > vp_size.y {
+            if *vis != Visibility::Hidden {
+                *vis = Visibility::Hidden;
+            }
+            continue;
+        }
+        if *vis != Visibility::Inherited {
+            *vis = Visibility::Inherited;
+        }
+        let desired_left = px((f_min.x * inv).floor());
+        let desired_top = px((f_min.y * inv).floor());
+        let desired_w = px(((f_max.x - f_min.x) * inv).ceil().max(40.0));
+        let desired_h = px(((f_max.y - f_min.y) * inv).ceil().max(40.0));
+        if style.left != desired_left
+            || style.top != desired_top
+            || style.width != desired_w
+            || style.height != desired_h
+        {
+            style.left = desired_left;
+            style.top = desired_top;
+            style.width = desired_w;
+            style.height = desired_h;
+        }
+    }
+
+    // Index port anchors once per frame in O(N + P) so wire tracking stays O(W).
     let mut outputs_map: std::collections::HashMap<(&str, usize), Vec2> =
         std::collections::HashMap::new();
     for (anchor, tf) in &q_outputs {
@@ -2996,142 +4318,862 @@ fn update_wire_endpoints(
         );
     }
 
+    let world_scale = (view.zoom.max(MIN_ZOOM) * scale_factor).max(0.01);
+    let stub_len_phys = 80.0 * world_scale;
     let pad_phys = 20.0 * scale_factor;
+    let reroute_offset_phys = (46.0 * zoom).clamp(24.0, 64.0) * scale_factor;
 
-    for (wire, mat_node, mut style, mut vis, wire_computed, wire_tf) in &mut q_wires {
+    // Pass 0: Locate all Blender-style Reroute dots (one per multi-input target anchor).
+    let mut reroute_map: std::collections::BTreeMap<(String, String), RerouteNodeMeta> =
+        std::collections::BTreeMap::new();
+    for (wire, _, _, _, _, _) in &q_wires {
+        if wire.role != WireRole::RerouteTrunk {
+            continue;
+        }
+        let Some(dst_center) = inputs_map
+            .get(&(wire.target_node_id.as_str(), Some(wire.target_script.as_str())))
+            .or_else(|| inputs_map.get(&(wire.target_node_id.as_str(), None)))
+            .copied()
+        else {
+            continue;
+        };
+        let card_left_phys = card_rects
+            .get(wire.target_node_id.as_str())
+            .map(|(tl, _)| tl.x)
+            .unwrap_or(dst_center.x - 16.0 * world_scale);
+        let reroute_pos = Vec2::new(card_left_phys - reroute_offset_phys, dst_center.y);
+        let key = (wire.target_node_id.clone(), wire.target_script.clone());
+        let dst_sel = selected_ids.contains(wire.target_node_id.as_str());
+        let dst_play = playing_ids.contains(wire.target_node_id.as_str());
+        reroute_map.insert(
+            key,
+            RerouteNodeMeta {
+                reroute_pos,
+                dst_center,
+                all_call: true,
+                all_cond: true,
+                any_selected: dst_sel,
+                any_playing: dst_play,
+                portal_count: 0,
+                portal_num: 0,
+                portal_accent: PORTAL_PALETTE[0],
+                single_portal_source_id: None,
+            },
+        );
+    }
+
+    // Pass 1: Classify which full edges are truncated into paired portals (with hysteresis),
+    // routing all multi-input edges directly into their target's Reroute dot.
+    let mut truncated_map: std::collections::BTreeMap<usize, TruncatedEdgeMeta> =
+        std::collections::BTreeMap::new();
+    for (mut wire, _, _, _, _, _) in &mut q_wires {
+        if wire.role != WireRole::Full {
+            continue;
+        }
         let Some(&src_center) =
             outputs_map.get(&(wire.source_node_id.as_str(), wire.source_port_index))
         else {
-            if *vis != Visibility::Hidden {
-                *vis = Visibility::Hidden;
-            }
+            continue;
+        };
+        let Some(raw_dst_center) = inputs_map
+            .get(&(wire.target_node_id.as_str(), Some(wire.target_script.as_str())))
+            .or_else(|| inputs_map.get(&(wire.target_node_id.as_str(), None)))
+            .copied()
+        else {
             continue;
         };
 
-        let (dst_center, dx) = if wire.fade_exit {
-            // Extend an outward fading exit wire horizontally from the external portal port dot.
-            let ray_len = (140.0 * view.zoom.max(MIN_ZOOM)).clamp(56.0, 260.0) * scale_factor;
-            (src_center + Vec2::new(ray_len, 0.0), ray_len * 0.42)
+        let ch_key = (wire.target_node_id.clone(), wire.target_script.clone());
+        let effective_dst = if let Some(rr) = reroute_map.get_mut(&ch_key) {
+            rr.all_call &= wire.is_call;
+            rr.all_cond &= wire.conditional && !wire.is_call;
+            if selected_ids.contains(wire.source_node_id.as_str()) {
+                rr.any_selected = true;
+            }
+            if playing_ids.contains(wire.source_node_id.as_str()) {
+                rr.any_playing = true;
+            }
+            rr.reroute_pos
         } else {
-            // Prefer matching the specific script row anchor inside a Folder node; fall back to node header anchor.
-            let dst = inputs_map
-                .get(&(wire.target_node_id.as_str(), Some(wire.target_script.as_str())))
-                .or_else(|| inputs_map.get(&(wire.target_node_id.as_str(), None)))
-                .copied();
-            let Some(dst) = dst else {
-                if *vis != Visibility::Hidden {
-                    *vis = Visibility::Hidden;
+            raw_dst_center
+        };
+
+        let world_delta = (effective_dst - src_center) / world_scale;
+        let world_dist = world_delta.length();
+        let is_truncated = if wire.was_truncated {
+            world_delta.x < -140.0 || world_dist > 920.0
+        } else {
+            world_delta.x < -220.0 || world_dist > 1050.0
+        };
+        wire.was_truncated = is_truncated;
+        if is_truncated {
+            let full_curve =
+                compute_full_wire_bezier(src_center, effective_dst, world_scale, 0.0);
+            let t_src = find_prefix_stub_t(
+                full_curve.0,
+                full_curve.1,
+                full_curve.2,
+                full_curve.3,
+                stub_len_phys,
+                world_scale,
+            );
+            let t_dst = find_suffix_stub_t(
+                full_curve.0,
+                full_curve.1,
+                full_curve.2,
+                full_curve.3,
+                stub_len_phys,
+                world_scale,
+            );
+            let src_stub = split_cubic_prefix(
+                full_curve.0,
+                full_curve.1,
+                full_curve.2,
+                full_curve.3,
+                t_src,
+            );
+            let dst_stub = split_cubic_suffix(
+                full_curve.0,
+                full_curve.1,
+                full_curve.2,
+                full_curve.3,
+                t_dst,
+            );
+            if let Some(rr) = reroute_map.get_mut(&ch_key) {
+                rr.portal_count += 1;
+                if rr.portal_count == 1 {
+                    rr.single_portal_source_id = Some(wire.source_node_id.clone());
+                } else {
+                    rr.single_portal_source_id = None;
                 }
+            }
+            truncated_map.insert(
+                wire.edge_key,
+                TruncatedEdgeMeta {
+                    src_center,
+                    dst_center: effective_dst,
+                    src_card_rect: card_rects.get(wire.source_node_id.as_str()).copied(),
+                    dst_card_rect: card_rects.get(wire.target_node_id.as_str()).copied(),
+                    target_channel_key: ch_key,
+                    full_curve,
+                    src_stub,
+                    dst_stub,
+                    is_call: wire.is_call,
+                    conditional: wire.conditional,
+                    show_target_end: true,
+                    channel_count: 1,
+                    channel_expanded: false,
+                    merged_all_call: wire.is_call,
+                    merged_all_cond: wire.conditional,
+                    portal_num: 0,
+                    accent: PORTAL_PALETTE[0],
+                },
+            );
+        }
+    }
+
+    // Group truncated edges by target channel `(target_node_id, target_script)`:
+    // - If a target has a Blender-style Reroute dot (`>= 2` incoming edges), the Reroute dot
+    //   itself displays the channel number `(1)` when collapsed, and clicking it splits out all
+    //   incoming portals as fanned large pills curving straight into the Reroute dot!
+    let mut target_channels: std::collections::BTreeMap<(String, String), Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (&edge_key, meta) in &truncated_map {
+        target_channels
+            .entry(meta.target_channel_key.clone())
+            .or_default()
+            .push(edge_key);
+    }
+    for (ch_idx, (ch_key, keys)) in target_channels.iter_mut().enumerate() {
+        let channel_num = ch_idx + 1;
+        let base_accent = PORTAL_PALETTE[ch_idx % PORTAL_PALETTE.len()];
+        let count = keys.len();
+        keys.sort_by(|a, b| {
+            let ya = truncated_map.get(a).map_or(0.0, |m| m.src_center.y);
+            let yb = truncated_map.get(b).map_or(0.0, |m| m.src_center.y);
+            ya.total_cmp(&yb).then_with(|| a.cmp(b))
+        });
+
+        let has_reroute = reroute_map.contains_key(ch_key);
+        let is_expanded = count > 1 && view.expanded_portal_target.as_ref() == Some(ch_key);
+        let all_call = keys
+            .iter()
+            .all(|k| truncated_map.get(k).is_some_and(|m| m.is_call));
+        let all_cond = keys
+            .iter()
+            .all(|k| truncated_map.get(k).is_some_and(|m| m.conditional && !m.is_call));
+
+        if let Some(rr) = reroute_map.get_mut(ch_key) {
+            rr.portal_num = channel_num;
+            rr.portal_accent = base_accent;
+        }
+
+        for (slot, &edge_key) in keys.iter().enumerate() {
+            let Some(meta) = truncated_map.get_mut(&edge_key) else {
                 continue;
             };
-            let dx = ((dst.x - src_center.x).abs() * 0.5)
-                .clamp(56.0 * scale_factor, 220.0 * scale_factor);
-            (dst, dx)
+            meta.portal_num = channel_num;
+            meta.channel_count = count;
+            meta.channel_expanded = is_expanded;
+            meta.merged_all_call = all_call;
+            meta.merged_all_cond = all_cond;
+
+            if has_reroute {
+                if !is_expanded {
+                    // Collapsed Reroute hub: render the small Blender Reroute dot `●` + trunk wire
+                    // into the card, AND extend a fading incoming stub + compact pill to its left
+                    // (matching normal portal wires).
+                    meta.accent = base_accent;
+                    meta.show_target_end = slot == 0;
+                    if slot == 0 && count > 1 {
+                        let reach_x = (54.0 * zoom).clamp(34.0, 72.0) * scale_factor;
+                        let stub_start = Vec2::new(meta.dst_center.x - reach_x, meta.dst_center.y);
+                        let handle_x = reach_x * 0.45;
+                        meta.dst_stub = (
+                            stub_start,
+                            stub_start + Vec2::new(handle_x, 0.0),
+                            meta.dst_center - Vec2::new(handle_x, 0.0),
+                            meta.dst_center,
+                        );
+                    }
+                } else {
+                    // Expanded/split: fan individual large source pills cleanly into the Reroute dot!
+                    meta.accent = PORTAL_PALETTE[(ch_idx + slot) % PORTAL_PALETTE.len()];
+                    meta.show_target_end = true;
+                    let slot_pitch_phys = 28.0 * scale_factor;
+                    let fan_y = (slot as f32 - (count as f32 - 1.0) * 0.5) * slot_pitch_phys;
+                    let reach_x = (64.0 * zoom.max(0.65)) * scale_factor;
+                    let stub_start =
+                        Vec2::new(meta.dst_center.x - reach_x, meta.dst_center.y + fan_y);
+                    let handle_x = reach_x * 0.52;
+                    meta.dst_stub = (
+                        stub_start,
+                        stub_start + Vec2::new(handle_x, 0.0),
+                        meta.dst_center - Vec2::new(handle_x, 0.0),
+                        meta.dst_center,
+                    );
+                }
+            } else {
+                // Single-input target (no Reroute dot).
+                meta.accent = base_accent;
+                meta.show_target_end = true;
+            }
+        }
+    }
+
+    // Pass 2: Update all GPU Bezier wires (full wires, hover previews, fading portal stubs, external rays).
+    for (wire, mat_node, mut style, mut vis, wire_computed, wire_tf) in &mut q_wires {
+        match wire.role {
+            WireRole::ExternalExit => {
+                let Some(&src_center) =
+                    outputs_map.get(&(wire.source_node_id.as_str(), wire.source_port_index))
+                else {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                };
+                let ray_len = 140.0 * world_scale;
+                let dst_center = src_center + Vec2::new(ray_len, 0.0);
+                let dx = ray_len * 0.42;
+                let highlighted = selected_ids.contains(wire.source_node_id.as_str());
+                let connected_to_playing = playing_ids.contains(wire.source_node_id.as_str());
+                let (color, width, dash_count, dash_ratio) = wire_style_params(
+                    wire.is_call,
+                    wire.conditional,
+                    highlighted,
+                    ray_len,
+                    scale_factor,
+                    zoom,
+                );
+                let dash_offset = if highlighted || connected_to_playing {
+                    elapsed * 1.45
+                } else {
+                    0.0
+                };
+                apply_wire_bezier(
+                    src_center,
+                    src_center + Vec2::new(dx, 0.0),
+                    dst_center - Vec2::new(dx, 0.0),
+                    dst_center,
+                    color,
+                    width,
+                    dash_count,
+                    dash_ratio,
+                    dash_offset,
+                    1.0,
+                    wire.source_node_id.as_str(),
+                    wire.target_node_id.as_str(),
+                    &card_occluders,
+                    occ_fade_phys,
+                    occ_corner_cap_phys,
+                    0.0,
+                    vp_top_left,
+                    vp_size,
+                    inv,
+                    scale_factor,
+                    pad_phys,
+                    &mat_node.0,
+                    &mut style,
+                    &mut vis,
+                    wire_computed,
+                    wire_tf,
+                    &mut materials,
+                );
+            }
+            WireRole::Full => {
+                if let Some(meta) = truncated_map.get(&wire.edge_key) {
+                    let edge_hovered = view.hovered_portal_edge == Some(wire.edge_key)
+                        || view.hovered_portal_channel.as_ref() == Some(&meta.target_channel_key);
+                    if edge_hovered {
+                        let (p0, p1, p2, p3) = meta.full_curve;
+                        let approx_len = cubic_approx_len(p0, p1, p2, p3);
+                        let (mut color, width, dash_count, dash_ratio) = wire_style_params(
+                            wire.is_call,
+                            wire.conditional,
+                            true,
+                            approx_len,
+                            scale_factor,
+                            zoom,
+                        );
+                        // Reveal the full curve cleanly with subtle transparency over occluded nodes.
+                        color.w *= 0.84;
+                        apply_wire_bezier(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            color,
+                            width,
+                            dash_count,
+                            dash_ratio,
+                            elapsed * 1.85,
+                            0.0,
+                            wire.source_node_id.as_str(),
+                            wire.target_node_id.as_str(),
+                            &card_occluders,
+                            occ_fade_phys,
+                            occ_corner_cap_phys,
+                            0.14,
+                            vp_top_left,
+                            vp_size,
+                            inv,
+                            scale_factor,
+                            pad_phys,
+                            &mat_node.0,
+                            &mut style,
+                            &mut vis,
+                            wire_computed,
+                            wire_tf,
+                            &mut materials,
+                        );
+                    } else if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                }
+
+                let Some(&src_center) =
+                    outputs_map.get(&(wire.source_node_id.as_str(), wire.source_port_index))
+                else {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                };
+                let Some(raw_dst_center) = inputs_map
+                    .get(&(wire.target_node_id.as_str(), Some(wire.target_script.as_str())))
+                    .or_else(|| inputs_map.get(&(wire.target_node_id.as_str(), None)))
+                    .copied()
+                else {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                };
+                // Route normal fan-in wires smoothly into the target's Blender Reroute dot when present.
+                let ch_key = (wire.target_node_id.clone(), wire.target_script.clone());
+                let dst_center = reroute_map
+                    .get(&ch_key)
+                    .map_or(raw_dst_center, |rr| rr.reroute_pos);
+                let dx = compute_normal_wire_dx(src_center, dst_center, world_scale);
+                let p1 = src_center + Vec2::new(dx, 0.0);
+                let p2 = dst_center - Vec2::new(dx, 0.0);
+                let approx_len = cubic_approx_len(src_center, p1, p2, dst_center);
+                let highlighted = selected_ids.contains(wire.source_node_id.as_str())
+                    || selected_ids.contains(wire.target_node_id.as_str());
+                let connected_to_playing = playing_ids.contains(wire.source_node_id.as_str())
+                    || playing_ids.contains(wire.target_node_id.as_str());
+                let (color, width, dash_count, dash_ratio) = wire_style_params(
+                    wire.is_call,
+                    wire.conditional,
+                    highlighted,
+                    approx_len,
+                    scale_factor,
+                    zoom,
+                );
+                let dash_offset = if highlighted || connected_to_playing {
+                    elapsed * 1.45
+                } else {
+                    0.0
+                };
+                apply_wire_bezier(
+                    src_center,
+                    p1,
+                    p2,
+                    dst_center,
+                    color,
+                    width,
+                    dash_count,
+                    dash_ratio,
+                    dash_offset,
+                    0.0,
+                    wire.source_node_id.as_str(),
+                    wire.target_node_id.as_str(),
+                    &card_occluders,
+                    occ_fade_phys,
+                    occ_corner_cap_phys,
+                    0.0,
+                    vp_top_left,
+                    vp_size,
+                    inv,
+                    scale_factor,
+                    pad_phys,
+                    &mat_node.0,
+                    &mut style,
+                    &mut vis,
+                    wire_computed,
+                    wire_tf,
+                    &mut materials,
+                );
+            }
+            WireRole::PortalSourceStub | WireRole::PortalTargetStub => {
+                let Some(meta) = truncated_map.get(&wire.edge_key) else {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                };
+                if wire.role == WireRole::PortalTargetStub && !meta.show_target_end {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                }
+                // Hide redundant stubs while the full wire is revealed on hover to prevent double-blending.
+                let is_hovered = view.hovered_portal_edge == Some(wire.edge_key)
+                    || view.hovered_portal_channel.as_ref() == Some(&meta.target_channel_key);
+                if is_hovered {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                }
+                let highlighted = selected_ids.contains(wire.source_node_id.as_str())
+                    || selected_ids.contains(wire.target_node_id.as_str());
+                let connected_to_playing = playing_ids.contains(wire.source_node_id.as_str())
+                    || playing_ids.contains(wire.target_node_id.as_str());
+                let ((p0, p1, p2, p3), fade_end, stub_is_call, stub_cond) =
+                    if wire.role == WireRole::PortalSourceStub {
+                        (meta.src_stub, 1.0_f32, wire.is_call, wire.conditional)
+                    } else if meta.channel_count > 1 && !meta.channel_expanded {
+                        (
+                            meta.dst_stub,
+                            -1.0_f32,
+                            meta.merged_all_call,
+                            meta.merged_all_cond,
+                        )
+                    } else {
+                        (meta.dst_stub, -1.0_f32, wire.is_call, wire.conditional)
+                    };
+                let approx_len = cubic_approx_len(p0, p1, p2, p3);
+                // Preserve exact `goto` (solid) / `conditional` (dashed green) / `call` (dashed cyan) semantics!
+                let (color, width, dash_count, dash_ratio) = wire_style_params(
+                    stub_is_call,
+                    stub_cond,
+                    highlighted,
+                    approx_len,
+                    scale_factor,
+                    zoom,
+                );
+                let dash_offset = if is_hovered || highlighted || connected_to_playing {
+                    elapsed * 1.65
+                } else {
+                    0.0
+                };
+                apply_wire_bezier(
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    color,
+                    width,
+                    dash_count,
+                    dash_ratio,
+                    dash_offset,
+                    fade_end,
+                    wire.source_node_id.as_str(),
+                    wire.target_node_id.as_str(),
+                    &card_occluders,
+                    occ_fade_phys,
+                    occ_corner_cap_phys,
+                    0.0,
+                    vp_top_left,
+                    vp_size,
+                    inv,
+                    scale_factor,
+                    pad_phys,
+                    &mat_node.0,
+                    &mut style,
+                    &mut vis,
+                    wire_computed,
+                    wire_tf,
+                    &mut materials,
+                );
+            }
+            WireRole::RerouteTrunk => {
+                let ch_key = (wire.target_node_id.clone(), wire.target_script.clone());
+                let Some(rr) = reroute_map.get(&ch_key) else {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                };
+                let ch_hovered = view.hovered_portal_channel.as_ref() == Some(&ch_key)
+                    || view.hovered_portal_edge.is_some_and(|ek| {
+                        truncated_map
+                            .get(&ek)
+                            .is_some_and(|m| m.target_channel_key == ch_key)
+                    });
+                let highlighted = rr.any_selected || ch_hovered;
+                let trunk_len = rr.reroute_pos.distance(rr.dst_center);
+                let (color, width, dash_count, dash_ratio) = wire_style_params(
+                    rr.all_call,
+                    rr.all_cond,
+                    highlighted,
+                    trunk_len,
+                    scale_factor,
+                    zoom,
+                );
+                let dash_offset = if highlighted || rr.any_playing {
+                    elapsed * 1.45
+                } else {
+                    0.0
+                };
+                let p0 = rr.reroute_pos;
+                let p3 = rr.dst_center;
+                let p1 = p0.lerp(p3, 0.33);
+                let p2 = p0.lerp(p3, 0.67);
+                apply_wire_bezier(
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    color,
+                    width,
+                    dash_count,
+                    dash_ratio,
+                    dash_offset,
+                    0.0,
+                    wire.target_node_id.as_str(),
+                    wire.target_node_id.as_str(),
+                    &card_occluders,
+                    occ_fade_phys,
+                    occ_corner_cap_phys,
+                    0.0,
+                    vp_top_left,
+                    vp_size,
+                    inv,
+                    scale_factor,
+                    pad_phys,
+                    &mat_node.0,
+                    &mut style,
+                    &mut vis,
+                    wire_computed,
+                    wire_tf,
+                    &mut materials,
+                );
+            }
+        }
+    }
+
+    // Pass 3: Position & style paired interactive Portal pills right at the curved stub tips.
+    let hovered_edge_channel: Option<(String, String)> = view
+        .hovered_portal_edge
+        .and_then(|ek| truncated_map.get(&ek))
+        .map(|m| m.target_channel_key.clone());
+
+    let mut need_redraw = false;
+    let margin_phys = 180.0 * scale_factor;
+    for (mut pill, mut style, mut bg, mut border, pill_computed) in &mut overlays.pills {
+        let Some(meta) = truncated_map.get(&pill.edge_key) else {
+            pill.is_merged_collapsed = false;
+            if style.display != Display::None {
+                style.display = Display::None;
+            }
+            continue;
         };
-
-        let p0_vp = src_center - vp_top_left;
-        let p3_vp = dst_center - vp_top_left;
-        let p1_vp = p0_vp + Vec2::new(dx, 0.0);
-        let p2_vp = p3_vp - Vec2::new(dx, 0.0);
-
-        let bb_min = p0_vp.min(p1_vp).min(p2_vp).min(p3_vp) - Vec2::splat(pad_phys);
-        let bb_max = p0_vp.max(p1_vp).max(p2_vp).max(p3_vp) + Vec2::splat(pad_phys);
-
-        // Viewport frustum culling: completely offscreen wires pay zero GPU fragment cost.
-        if bb_max.x < 0.0 || bb_max.y < 0.0 || bb_min.x > vp_size.x || bb_min.y > vp_size.y {
-            if *vis != Visibility::Hidden {
-                *vis = Visibility::Hidden;
+        if !pill.is_source_end && !meta.show_target_end {
+            pill.is_merged_collapsed = false;
+            if style.display != Display::None {
+                style.display = Display::None;
             }
             continue;
         }
-        if *vis != Visibility::Inherited {
-            *vis = Visibility::Inherited;
+        pill.is_merged_collapsed =
+            !pill.is_source_end && meta.channel_count > 1 && !meta.channel_expanded;
+
+        let tip = if pill.is_source_end {
+            meta.src_stub.3
+        } else {
+            meta.dst_stub.0
+        };
+        let tip_vp = tip - vp_top_left;
+        if tip_vp.x < -margin_phys
+            || tip_vp.y < -margin_phys
+            || tip_vp.x > vp_size.x + margin_phys
+            || tip_vp.y > vp_size.y + margin_phys
+        {
+            if style.display != Display::None {
+                style.display = Display::None;
+            }
+            continue;
         }
 
-        // Shrink the wire quad to the clamped tight bounding box inside the viewport.
-        let q_min = bb_min.clamp(Vec2::ZERO, vp_size);
-        let q_max = bb_max.clamp(Vec2::ZERO, vp_size);
-        let desired_left = px((q_min.x * inv).floor());
-        let desired_top = px((q_min.y * inv).floor());
-        let desired_w = px(((q_max.x - q_min.x) * inv).ceil().max(2.0));
-        let desired_h = px(((q_max.y - q_min.y) * inv).ceil().max(2.0));
+        let just_shown = style.display == Display::None;
+        if just_shown {
+            style.display = Display::Flex;
+            need_redraw = true;
+        }
+        let tip_logical = tip_vp * inv;
+        let half_h = 10.0;
+        let pill_w = if pill_computed.size().x > 1.0 {
+            pill_computed.size().x * inv
+        } else {
+            need_redraw = true;
+            64.0
+        };
+        // Merged/expanded target pills attach flush to the left end of their horizontal fanned stub;
+        // single curved stubs extend cleanly along their tangent with elbow clearance.
+        let (extend_right, vertical_nudge) = if !pill.is_source_end && meta.channel_count > 1 {
+            (false, 0.0)
+        } else if pill.is_source_end {
+            let turned_back = (meta.src_stub.3.x - meta.src_stub.2.x) < 0.0;
+            let dy_dir = (meta.src_stub.3.y - meta.src_center.y).signum();
+            let nudge = if turned_back {
+                if dy_dir == 0.0 { 16.0 } else { dy_dir * 16.0 }
+            } else {
+                0.0
+            };
+            (!turned_back, nudge)
+        } else {
+            let turned_back = (meta.dst_stub.1.x - meta.dst_stub.0.x) < 0.0;
+            let dy_dir = (meta.dst_stub.0.y - meta.dst_center.y).signum();
+            let nudge = if turned_back {
+                if dy_dir == 0.0 { -16.0 } else { dy_dir * 16.0 }
+            } else {
+                0.0
+            };
+            (turned_back, nudge)
+        };
+        let mut pill_left = if extend_right {
+            (tip_logical.x - 2.0).round()
+        } else {
+            (tip_logical.x - pill_w + 2.0).round()
+        };
+        let pill_top = (tip_logical.y - half_h + vertical_nudge).round();
+        // Keep the pill strictly outside its own node card (and left of its Reroute dot if present).
+        if pill.is_source_end {
+            if let Some((tl, br)) = meta.src_card_rect {
+                let card_top = (tl.y - vp_top_left.y) * inv;
+                let card_bot = (br.y - vp_top_left.y) * inv;
+                let card_right = (br.x - vp_top_left.x) * inv;
+                if pill_top + 20.0 > card_top - 4.0 && pill_top < card_bot + 4.0 {
+                    pill_left = pill_left.max((card_right + 8.0).round());
+                }
+            }
+        } else if let Some(rr) = reroute_map.get(&meta.target_channel_key) {
+            let rr_x = (rr.reroute_pos.x - vp_top_left.x) * inv;
+            let rr_y = (rr.reroute_pos.y - vp_top_left.y) * inv;
+            if pill_top + 20.0 > rr_y - 12.0 && pill_top < rr_y + 12.0 {
+                pill_left = pill_left.min((rr_x - pill_w - 10.0).round());
+            }
+        } else if let Some((tl, br)) = meta.dst_card_rect {
+            let card_top = (tl.y - vp_top_left.y) * inv;
+            let card_bot = (br.y - vp_top_left.y) * inv;
+            let card_left = (tl.x - vp_top_left.x) * inv;
+            if pill_top + 20.0 > card_top - 4.0 && pill_top < card_bot + 4.0 {
+                pill_left = pill_left.min((card_left - pill_w - 8.0).round());
+            }
+        }
+        let desired_left = px(pill_left);
+        let desired_top = px(pill_top);
+        if style.left != desired_left || style.top != desired_top {
+            style.left = desired_left;
+            style.top = desired_top;
+        }
+
+        let is_hovered = view.hovered_portal_edge == Some(pill.edge_key)
+            || view.hovered_portal_channel.as_ref() == Some(&meta.target_channel_key)
+            || (pill.is_merged_collapsed
+                && hovered_edge_channel.as_ref() == Some(&meta.target_channel_key));
+        let desired_bg = if is_hovered {
+            meta.accent.with_alpha(0.24)
+        } else if !pill.is_source_end && meta.channel_expanded {
+            meta.accent.with_alpha(0.14)
+        } else {
+            Color::srgba(0.11, 0.125, 0.148, 0.94)
+        };
+        let desired_border = if is_hovered || (!pill.is_source_end && meta.channel_expanded) {
+            meta.accent
+        } else {
+            meta.accent.with_alpha(0.68)
+        };
+        if bg.0 != desired_bg {
+            bg.0 = desired_bg;
+        }
+        if border.top != desired_border {
+            *border = BorderColor::all(desired_border);
+        }
+    }
+
+    for (dot, mut bg) in &mut overlays.pill_dots {
+        let Some(meta) = truncated_map.get(&dot.edge_key) else {
+            continue;
+        };
+        if bg.0 != meta.accent {
+            bg.0 = meta.accent;
+        }
+    }
+
+    let compact_labels = view.zoom < 0.58;
+    for (pt, mut text) in &mut overlays.pill_texts {
+        let Some(meta) = truncated_map.get(&pt.edge_key) else {
+            continue;
+        };
+        let flow = "→";
+        let desired = if !pt.is_source_end && meta.channel_count > 1 && !meta.channel_expanded {
+            if compact_labels {
+                format!("{flow} {} ×{}", meta.portal_num, meta.channel_count)
+            } else {
+                format!("×{} {flow} {}", meta.channel_count, meta.portal_num)
+            }
+        } else if !pt.is_source_end && meta.channel_expanded {
+            // Split target pills always show full source labels for easy identification.
+            format!("{} {flow} {}", pt.partner_label, meta.portal_num)
+        } else if compact_labels {
+            if pt.is_source_end {
+                format!("{} {flow}", meta.portal_num)
+            } else {
+                format!("{flow} {}", meta.portal_num)
+            }
+        } else if pt.is_source_end {
+            format!("{} {flow} {}", meta.portal_num, pt.partner_label)
+        } else {
+            format!("{} {flow} {}", pt.partner_label, meta.portal_num)
+        };
+        if text.0 != desired {
+            text.0 = desired;
+            need_redraw = true;
+        }
+    }
+
+    // Pass 4: Position & style Blender-style Reroute dots (always a crisp small 10x10 circle).
+    for (mut dot, mut style, mut bg, mut border) in &mut overlays.reroutes {
+        let Some(rr) = reroute_map.get(&dot.target_channel_key) else {
+            if style.display != Display::None {
+                style.display = Display::None;
+            }
+            continue;
+        };
+        let pos_vp = rr.reroute_pos - vp_top_left;
+        if pos_vp.x < -margin_phys
+            || pos_vp.y < -margin_phys
+            || pos_vp.x > vp_size.x + margin_phys
+            || pos_vp.y > vp_size.y + margin_phys
+        {
+            if style.display != Display::None {
+                style.display = Display::None;
+            }
+            continue;
+        }
+
+        dot.portal_count = rr.portal_count;
+        dot.single_portal_source_id = rr.single_portal_source_id.clone();
+
+        let is_portal_hub = rr.portal_count > 0;
+        let is_expanded = is_portal_hub
+            && rr.portal_count >= 2
+            && view.expanded_portal_target.as_ref() == Some(&dot.target_channel_key);
+        let is_hovered = is_portal_hub
+            && (view.hovered_portal_channel.as_ref() == Some(&dot.target_channel_key)
+                || hovered_edge_channel.as_ref() == Some(&dot.target_channel_key));
+
+        let size_px = 10.0_f32;
+        let radius_px = size_px * 0.5;
+        let pos_logical = pos_vp * inv;
+        let desired_left = px((pos_logical.x - radius_px).round());
+        let desired_top = px((pos_logical.y - radius_px).round());
+        let desired_w = px(size_px);
+        let desired_h = px(size_px);
+        let desired_radius = BorderRadius::all(px(radius_px));
+
+        if style.display != Display::Flex {
+            style.display = Display::Flex;
+            need_redraw = true;
+        }
         if style.left != desired_left
             || style.top != desired_top
             || style.width != desired_w
             || style.height != desired_h
+            || style.border_radius != desired_radius
         {
             style.left = desired_left;
             style.top = desired_top;
             style.width = desired_w;
             style.height = desired_h;
+            style.border_radius = desired_radius;
         }
 
-        // Express control points relative to the wire quad's actual current-frame top-left
-        // so endpoints stay pixel-locked with zero 1-frame lag even while resizing/panning.
-        let quad_top_left = if wire_computed.size().x > 0.0 && wire_computed.size().y > 0.0 {
-            wire_tf.to_scale_angle_translation().2 - wire_computed.size() * 0.5
+        let desired_bg = if is_portal_hub && (is_hovered || is_expanded) {
+            rr.portal_accent.with_alpha(0.55)
+        } else if rr.any_selected {
+            colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.35)
         } else {
-            vp_top_left + q_min
+            Color::srgba(0.14, 0.155, 0.18, 0.96)
         };
-        let p0 = src_center - quad_top_left;
-        let p3 = dst_center - quad_top_left;
-        let p1 = p0 + Vec2::new(dx, 0.0);
-        let p2 = p3 - Vec2::new(dx, 0.0);
-
-        // Approximate cubic Bezier arc length from control polygon & chord average so dashes stay uniform.
-        let chord = p0.distance(p3);
-        let poly = p0.distance(p1) + p1.distance(p2) + p2.distance(p3);
-        let approx_len = (chord + poly) * 0.5;
-
-        let highlighted = project.selected_graph_node.as_deref().is_some_and(|sel| {
-            sel == wire.source_node_id || sel == wire.target_node_id
-        });
-        let connected_to_playing = playing_node_id
-            .is_some_and(|p| p == wire.source_node_id || p == wire.target_node_id);
-        let (color, width, dash_count, dash_ratio) = wire_style_params(
-            wire.is_call,
-            wire.conditional,
-            highlighted,
-            approx_len,
-            scale_factor,
-        );
-        let dash_offset = if highlighted || connected_to_playing {
-            elapsed * 1.45
-        } else {
-            0.0
-        };
-        let feather = 1.0 * scale_factor;
-        let fade_end = if wire.fade_exit { 1.0 } else { 0.0 };
-
-        // Avoid mutating Assets<ConnectionMaterial> (and triggering GPU re-upload) when unchanged.
-        if let Some(existing) = materials.get(&mat_node.0) {
-            let same = existing.p0.distance_squared(p0) < 0.01
-                && existing.p1.distance_squared(p1) < 0.01
-                && existing.p2.distance_squared(p2) < 0.01
-                && existing.p3.distance_squared(p3) < 0.01
-                && existing.color.distance_squared(color) < 1e-5
-                && (existing.width - width).abs() < 0.01
-                && (existing.dash_count - dash_count).abs() < 0.01
-                && (existing.dash_offset - dash_offset).abs() < 0.005
-                && (existing.fade_end - fade_end).abs() < 0.01;
-            if same {
-                continue;
+        let desired_border = if is_portal_hub {
+            if is_hovered || is_expanded {
+                rr.portal_accent
+            } else {
+                rr.portal_accent.with_alpha(0.86)
             }
+        } else if rr.any_selected {
+            colors::GRAPH_NODE_SELECTED_BORDER
+        } else if rr.all_call {
+            colors::WIRE_CALL
+        } else if rr.all_cond {
+            colors::WIRE_CONDITIONAL
+        } else {
+            colors::WIRE_DIRECT
+        };
+        if bg.0 != desired_bg {
+            bg.0 = desired_bg;
         }
+        if border.top != desired_border {
+            *border = BorderColor::all(desired_border);
+        }
+    }
 
-        if let Some(mut mat) = materials.get_mut(&mat_node.0) {
-            mat.p0 = p0;
-            mat.p1 = p1;
-            mat.p2 = p2;
-            mat.p3 = p3;
-            mat.color = color;
-            mat.width = width;
-            mat.feather = feather;
-            mat.dash_count = dash_count;
-            mat.dash_ratio = dash_ratio;
-            mat.dash_offset = dash_offset;
-            mat.fade_end = fade_end;
+    for (_rt, mut text) in &mut overlays.reroute_texts {
+        if !text.0.is_empty() {
+            text.0.clear();
+            need_redraw = true;
         }
+    }
+
+    if need_redraw {
+        redraw.write(RequestRedraw);
     }
 }
 
@@ -3585,5 +5627,126 @@ mod tests {
             max_step_jump < 0.05,
             "anchor jumped by {max_step_jump}px on final zoom snap"
         );
+    }
+
+    #[test]
+    fn portal_stubs_follow_exact_full_bezier_direction_with_continuity() {
+        // 1. Row-wrap downward backward edge: curvature-guided stub rounds the C-elbow and
+        //    turns back left into the corridor so its exit direction is unmistakable without hover.
+        let src = Vec2::new(2320.0, 90.0);
+        let dst = Vec2::new(44.0, 286.0);
+        let (p0, p1, p2, p3) = compute_full_wire_bezier(src, dst, 1.0, 0.0);
+        let t_src = find_prefix_stub_t(p0, p1, p2, p3, 62.0, 1.0);
+        let t_dst = find_suffix_stub_t(p0, p1, p2, p3, 62.0, 1.0);
+        let s_stub = split_cubic_prefix(p0, p1, p2, p3, t_src);
+        let d_stub = split_cubic_suffix(p0, p1, p2, p3, t_dst);
+
+        assert!(s_stub.3.distance(eval_cubic(p0, p1, p2, p3, t_src)) < 1e-3);
+        assert!(d_stub.0.distance(eval_cubic(p0, p1, p2, p3, t_dst)) < 1e-3);
+        assert!(
+            s_stub.3.x < s_stub.2.x,
+            "row-wrap source stub should round past the curvature peak and point leftward"
+        );
+        assert!(s_stub.3.y > src.y + 12.0, "source stub drops downward toward row 2");
+        assert!(
+            d_stub.1.x < d_stub.0.x,
+            "row-wrap target stub should arrive from the right corridor and round into left port"
+        );
+        assert!(d_stub.0.y < dst.y - 12.0, "target stub descends from row 1 above");
+
+        // 2. Upward long forward edge: source bends upward, target rises from below-left.
+        let src_u = Vec2::new(280.0, 420.0);
+        let dst_u = Vec2::new(1500.0, 120.0);
+        let (q0, q1, q2, q3) = compute_full_wire_bezier(src_u, dst_u, 1.0, 0.0);
+        let tu_src = find_prefix_stub_t(q0, q1, q2, q3, 62.0, 1.0);
+        let tu_dst = find_suffix_stub_t(q0, q1, q2, q3, 62.0, 1.0);
+        let su = split_cubic_prefix(q0, q1, q2, q3, tu_src);
+        let du = split_cubic_suffix(q0, q1, q2, q3, tu_dst);
+
+        assert!(su.3.y < src_u.y - 3.0, "upward forward stub should bend upward");
+        assert!(du.0.y > dst_u.y + 3.0, "upward target stub should arrive from below");
+        assert!(
+            cubic_approx_len(su.0, su.1, su.2, su.3) >= 58.0,
+            "forward source stub must keep full visible length"
+        );
+        assert!(
+            cubic_approx_len(du.0, du.1, du.2, du.3) >= 58.0,
+            "forward target stub must keep full visible length"
+        );
+
+        // 3. Far-apart horizontal & near-vertical edges must always protrude well past the ~18px card border.
+        for delta in [
+            Vec2::new(1200.0, 0.0),
+            Vec2::new(2600.0, -250.0),
+            Vec2::new(40.0, 1400.0),
+            Vec2::new(-90.0, 1130.0),
+            Vec2::new(-382.0, -1570.0),
+            Vec2::new(20.0, -1400.0),
+        ] {
+            let a = Vec2::new(2000.0, 2000.0);
+            let b = a + delta;
+            let (f0, f1, f2, f3) = compute_full_wire_bezier(a, b, 1.0, 0.0);
+            let ts = find_prefix_stub_t(f0, f1, f2, f3, 80.0, 1.0);
+            let td = find_suffix_stub_t(f0, f1, f2, f3, 80.0, 1.0);
+            let ps = split_cubic_prefix(f0, f1, f2, f3, ts);
+            let pd = split_cubic_suffix(f0, f1, f2, f3, td);
+            let max_src_protrude = (0..=16)
+                .map(|k| eval_cubic(ps.0, ps.1, ps.2, ps.3, k as f32 / 16.0).x - a.x)
+                .fold(0.0_f32, f32::max);
+            let max_dst_protrude = (0..=16)
+                .map(|k| b.x - eval_cubic(pd.0, pd.1, pd.2, pd.3, k as f32 / 16.0).x)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_src_protrude >= 42.0,
+                "source stub did not protrude past card border for delta={delta:?}: protrude={max_src_protrude}"
+            );
+            assert!(
+                max_dst_protrude >= 42.0,
+                "target stub did not protrude past card border for delta={delta:?}: protrude={max_dst_protrude}"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_bezier_handles_and_stub_cutoffs_are_strictly_zoom_invariant() {
+        let src_w = Vec2::new(280.0, 320.0);
+        let dst_w = Vec2::new(384.0, 90.0);
+        let dx_ref = compute_normal_wire_dx(src_w, dst_w, 1.0);
+        for z in [0.25_f32, 0.5, 1.0, 1.8, 2.5] {
+            let ws = z * 2.0; // e.g. Retina 2x
+            let dx_z = compute_normal_wire_dx(src_w * ws, dst_w * ws, ws);
+            assert!(
+                (dx_z / ws - dx_ref).abs() < 1e-4,
+                "normal wire handle drifted at zoom={z}: {} vs {}",
+                dx_z / ws,
+                dx_ref
+            );
+        }
+
+        // Also check row-wrap portal curve & curvature stub cutoffs across zoom levels.
+        let r_src = Vec2::new(2320.0, 90.0);
+        let r_dst = Vec2::new(44.0, 286.0);
+        let (p0_ref, p1_ref, p2_ref, p3_ref) = compute_full_wire_bezier(r_src, r_dst, 1.0, 0.0);
+        let t_src_ref = find_prefix_stub_t(p0_ref, p1_ref, p2_ref, p3_ref, 62.0, 1.0);
+        let t_dst_ref = find_suffix_stub_t(p0_ref, p1_ref, p2_ref, p3_ref, 62.0, 1.0);
+        for z in [0.25_f32, 0.45, 1.0, 2.2] {
+            let ws = z * 2.0;
+            let (p0, p1, p2, p3) = compute_full_wire_bezier(r_src * ws, r_dst * ws, ws, 0.0);
+            assert!(((p1 - p0) / ws - (p1_ref - p0_ref)).length() < 1e-3);
+            assert!(((p2 - p3) / ws - (p2_ref - p3_ref)).length() < 1e-3);
+            let ts = find_prefix_stub_t(p0, p1, p2, p3, 62.0 * ws, ws);
+            let td = find_suffix_stub_t(p0, p1, p2, p3, 62.0 * ws, ws);
+            assert!((ts - t_src_ref).abs() < 1e-4, "t_src drifted at zoom={z}: {ts} vs {t_src_ref}");
+            assert!((td - t_dst_ref).abs() < 1e-4, "t_dst drifted at zoom={z}: {td} vs {t_dst_ref}");
+        }
+
+        // Verify wire stroke thickness scales dynamically with zoom and respects lower/upper bounds.
+        let (_, w_min, _, _) = wire_style_params(false, false, false, 200.0, 1.0, 0.15);
+        let (_, w_mid, _, _) = wire_style_params(false, false, false, 200.0, 1.0, 1.0);
+        let (_, w_max, _, _) = wire_style_params(false, false, false, 200.0, 1.0, 2.5);
+        assert!((w_min - 1.1).abs() < 1e-4);
+        assert!((w_mid - 2.1).abs() < 1e-4);
+        assert!((w_max - 3.8).abs() < 1e-4);
+        assert!(w_min < w_mid && w_mid < w_max);
     }
 }
